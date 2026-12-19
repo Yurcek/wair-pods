@@ -17,6 +17,7 @@ pub(crate) const AVDTP_START: u8 = 0x07;
 pub(crate) const AVDTP_CLOSE: u8 = 0x08;
 pub(crate) const AVDTP_SUSPEND: u8 = 0x09;
 pub(crate) const AVDTP_SET_CONFIGURATION: u8 = 0x03;
+const AVDTP_ABORT: u8 = 0x0A;
 const AVDTP_ANSWER_TIMEOUT_MS: u64 = 1000;
 /// AVDTP error BAD_STATE: the stream is not in a state the command applies to.
 const AVDTP_BAD_STATE: u8 = 0x31;
@@ -70,6 +71,37 @@ impl AvdtpState {
 
 fn name(signal: u8) -> &'static str {
     if signal == AVDTP_SUSPEND { "SUSPEND" } else { "START" }
+}
+
+/// The log line for an AVDTP signaling packet that opens, starts, suspends, closes or aborts the
+/// stream (`from` sent it); `None` for the others (discovery, capabilities, configuration, delay
+/// reports) and for fragments. With it the log tells who stopped a stream that went silent.
+pub(crate) fn stream_event(from: &str, data: &[u8]) -> Option<String> {
+    // Packet type in bits 2-3: 0 = single packet.
+    if data.len() < 2 || (data[0] >> 2) & 0x03 != 0 {
+        return None;
+    }
+    let signal = data[1] & 0x3F;
+    let what = match signal {
+        AVDTP_OPEN => "OPEN",
+        AVDTP_START => "START",
+        AVDTP_SUSPEND => "SUSPEND",
+        AVDTP_CLOSE => "CLOSE",
+        AVDTP_ABORT => "ABORT",
+        _ => return None,
+    };
+    let label = data[0] >> 4;
+    Some(match data[0] & 0x03 {
+        0x00 => format!("{from} sends AVDTP {what} (label {label})"),
+        0x02 => format!("{from} accepts AVDTP {what} (label {label})"),
+        0x03 => {
+            // START and SUSPEND rejects name the refused SEID before the error code.
+            let at = if matches!(signal, AVDTP_START | AVDTP_SUSPEND) { 3 } else { 2 };
+            let error = data.get(at).copied().unwrap_or(0);
+            format!("{from} rejects AVDTP {what} (label {label}), error 0x{error:02X}")
+        }
+        _ => format!("{from} answers AVDTP {what} with a general reject (label {label})"),
+    })
 }
 
 impl HciProxy {
@@ -151,7 +183,13 @@ impl Core {
             return false;
         }
         let held = link.a2dp_held;
+        let address = link.address;
         let Some(a) = link.avdtp.as_mut() else { return false };
+        if cid == a.signal_remote
+            && let Some(line) = stream_event("Windows", data)
+        {
+            log::info!(target: "a2dp", "{address:012X}: {line}");
+        }
         if cid == a.media_remote && held {
             link.dropping_pdu = usize::from(u16_at(payload, 0)) + 4 > payload.len();
             return true;
@@ -170,6 +208,7 @@ impl Core {
             AVDTP_START => {
                 a.windows_streaming = true;
                 if held {
+                    log::info!(target: "a2dp", "{address:012X}: Windows' START answered here, the stream is held");
                     self.answer_windows(link, label, signal);
                     return true;
                 }
@@ -178,6 +217,7 @@ impl Core {
             AVDTP_SUSPEND => {
                 a.windows_streaming = false;
                 if held {
+                    log::info!(target: "a2dp", "{address:012X}: Windows' SUSPEND answered here, the stream is held");
                     self.answer_windows(link, label, signal);
                     return true;
                 }
@@ -786,5 +826,29 @@ mod tests {
         assert!(!windows_avdtp(&rig, 0x0046, &[0x80; 20]));
         assert!(!rig.proxy.filter_windows_acl(&[]));
         assert!(rig.sent().is_empty());
+    }
+
+    #[test]
+    fn stream_events_name_who_starts_and_stops_the_stream() {
+        use super::stream_event;
+        // Commands: label in the high nibble, SEID 1 shifted by 2.
+        assert_eq!(stream_event("Windows", &[0x30, 0x07, 0x04]).as_deref(), Some("Windows sends AVDTP START (label 3)"));
+        assert_eq!(stream_event("AirPods", &[0x50, 0x09, 0x04]).as_deref(), Some("AirPods sends AVDTP SUSPEND (label 5)"));
+        assert_eq!(stream_event("AirPods", &[0x20, 0x08, 0x04]).as_deref(), Some("AirPods sends AVDTP CLOSE (label 2)"));
+        // Answers.
+        assert_eq!(stream_event("AirPods", &[0x32, 0x07]).as_deref(), Some("AirPods accepts AVDTP START (label 3)"));
+        assert_eq!(
+            stream_event("AirPods", &[0x33, 0x07, 0x04, 0x31]).as_deref(),
+            Some("AirPods rejects AVDTP START (label 3), error 0x31")
+        );
+        assert_eq!(stream_event("AirPods", &[0x13, 0x06, 0x12]).as_deref(), Some("AirPods rejects AVDTP OPEN (label 1), error 0x12"));
+        assert_eq!(
+            stream_event("Windows", &[0x41, 0x0A]).as_deref(),
+            Some("Windows answers AVDTP ABORT with a general reject (label 4)")
+        );
+        // Not about the stream's state, a fragment, or too short.
+        assert_eq!(stream_event("Windows", &[0x10, 0x02, 0x04]), None);
+        assert_eq!(stream_event("Windows", &[0x34, 0x07, 0x04]), None);
+        assert_eq!(stream_event("Windows", &[0x30]), None);
     }
 }

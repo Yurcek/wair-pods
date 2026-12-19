@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use wair_ipc::{aap as msg, error};
 
-use super::avdtp::{AvdtpState, is_own_avdtp_answer};
+use super::avdtp::{AvdtpState, is_own_avdtp_answer, stream_event};
 use super::voice::{VoiceLink, VoiceLinkInfo};
 use crate::hfp_ag::HandsFreeAg;
 use crate::rfcomm;
@@ -952,6 +952,13 @@ impl State {
                         || is_own_avdtp_answer(link, cid, sig);
                     if cid == 0x0001 && !link.inbound_ours {
                         core.note_inbound_signaling(link, sig);
+                    }
+                    // The AirPods' AVDTP for Windows (our own answers are logged where they are handled).
+                    if !link.inbound_ours
+                        && link.avdtp.as_ref().is_some_and(|a| cid == a.signal_local)
+                        && let Some(line) = stream_event("AirPods", sig)
+                    {
+                        log::info!(target: "a2dp", "{:012X}: {line}", link.address);
                     }
                     if cid == 0x0001 && !link.inbound_ours && !link.ids.is_empty() && head.len() >= 10 {
                         log::info!(target: "aap", "{:012X}: signaling 0x{:02X} id 0x{:02X} for Windows while ours wait ({})", link.address, head[8], head[9], link.ids.len());
