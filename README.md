@@ -209,7 +209,8 @@ For the app:
 
 ### Tray and nearby popup
 
-- Closing the window keeps wair-pods in the tray. Tray menu: Open wair-pods, Start with Windows, Quit wair-pods.
+- Left-click the tray icon for a quick status card. Click outside to close it. Right-click and choose Settings for the full window.
+- After a connection, the card stays visible for five seconds. Drag the slider to adjust the Windows default output volume or choose a supported listening mode. The tray card also has a green Connected button to disconnect.
 - When your AirPods are near and connected to another device, a popup shows their picture, name and battery with Connect and Not now.
 - Several pairs nearby? You get a "Connect AirPods?" list. Press Esc to dismiss.
 - Nearby detection works after you connect your AirPods once.

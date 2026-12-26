@@ -22,7 +22,7 @@ pub const WINDOW: (f32, f32) = (384.0, 620.0);
 const CARD_W: f32 = 352.0;
 /// The art's width; the batteries' halves line up with it.
 const ART_W: f32 = 300.0;
-/// A finished connection or an open case stays on screen this long, as in the current app.
+const SUCCESS_FOR: Duration = Duration::from_secs(5);
 const SHOWN_FOR: Duration = Duration::from_secs(12);
 const CONNECT_TAKES: Duration = Duration::from_millis(2200);
 const BATTERY_TICK: Duration = Duration::from_millis(2500);
@@ -96,6 +96,17 @@ pub enum Demo {
 }
 
 pub struct PopupState {
+    quick: bool,
+    target: Option<backend::Pair>,
+    hovering: bool,
+    pending: Option<Instant>,
+    spinner_time: f64,
+    attached: Option<Device>,
+    controls: Option<backend::Live>,
+    volume: Option<i32>,
+    refresh: Option<Instant>,
+    down: bool,
+    dragging: bool,
     pub view: View,
     pub devices: Vec<Device>,
     pub active: usize,
@@ -125,6 +136,17 @@ pub struct PopupState {
 impl Default for PopupState {
     fn default() -> Self {
         let mut s = PopupState {
+            quick: false,
+            target: None,
+            hovering: false,
+            pending: None,
+            spinner_time: 0.0,
+            attached: None,
+            controls: None,
+            volume: None,
+            refresh: None,
+            down: false,
+            dragging: false,
             view: View::CaseOpen,
             devices: Vec::new(),
             active: 0,
@@ -170,6 +192,8 @@ fn max() -> Device { demo("AirPods Max", "max", [None, None, None, bat(58, false
 fn apply(s: &mut PopupState, demo: Demo) {
     s.epoch += 1;
     s.active = 0;
+    s.quick = false;
+    s.dragging = false;
     s.preview = true;
     s.live = false;
     s.shown.clear();
@@ -202,8 +226,60 @@ pub fn start(s: &mut PopupState, demo: Demo, tx: &mut Tx) {
 
 // ---- actions ----------------------------------------------------------------------------------
 
+/// The tray panel shares the overlay, but stays open until dismissed.
+pub fn toggle() {
+    let Some(h) = HANDLE.get() else { return };
+    h.update(|s, tx| {
+        if s.quick {
+            dismiss(s);
+            return;
+        }
+        unhold(s);
+        s.quick = true;
+        s.hovering = false;
+        s.live = true;
+        s.preview = false;
+        s.active = 0;
+        s.view = View::Connected;
+        s.devices = s.attached.clone().into_iter().collect();
+        s.shown.clear();
+        s.connect_at = None;
+        s.tick_at = None;
+        s.close_at = None;
+        s.dragging = false;
+        s.down = wair_win::pointer::button_down();
+        s.volume = s.attached.as_ref().and_then(|_| wair_win::audio::master_volume(None).ok());
+        s.refresh = Some(Instant::now() + Duration::from_millis(250));
+        s.epoch += 1;
+        if let Some(h) = HANDLE.get() { h.fade_in(Duration::from_millis(180)); }
+        tx.animated();
+        schedule(s, tx);
+    });
+}
+
+fn retry_busy(s: &PopupState) -> bool {
+    s.pending.is_some() || s.target.as_ref().is_some_and(|p| p.conn == backend::Conn::Connecting)
+}
+
+fn spinning(s: &PopupState) -> bool {
+    if s.quick {
+        s.devices.is_empty() && retry_busy(s)
+    } else {
+        s.view == View::Connecting && (!s.live || !s.shown.is_empty())
+    }
+}
+
 fn schedule(s: &PopupState, tx: &mut Tx) {
-    if let Some(next) = [s.connect_at, s.close_at, s.tick_at, s.reveal_at].into_iter().flatten().min() {
+    if spinning(s) {
+        tx.wake_after(Duration::ZERO);
+    }
+    if s.quick {
+        tx.wake_after(Duration::from_millis(16));
+    } else if s.live && matches!(s.view, View::Connected | View::CaseOpen) && s.close_at.is_some() {
+        tx.wake_after(Duration::from_millis(250));
+    }
+    let close = if s.dragging { Some(Instant::now() + Duration::from_millis(50)) } else { s.close_at };
+    if let Some(next) = [s.connect_at, close, s.tick_at, s.reveal_at].into_iter().flatten().min() {
         tx.wake_after(next.saturating_duration_since(Instant::now()));
     }
 }
@@ -211,6 +287,7 @@ fn schedule(s: &PopupState, tx: &mut Tx) {
 fn connect(s: &mut PopupState, index: usize, tx: &mut Tx) {
     s.active = index;
     s.view = View::Connecting;
+    tx.wake_after(Duration::ZERO);
     if s.live {
         // The core's offer moves to Connecting, then to its result, through the next snapshots.
         if let (Some(core), Some(d)) = (backend::get(), s.devices.get(index)) {
@@ -231,14 +308,17 @@ fn cancel(s: &mut PopupState) {
 }
 
 fn dismiss(s: &mut PopupState) {
+    s.quick = false;
+    if s.view == View::Connecting { s.view = View::Offer; }
+    s.dragging = false;
     s.connect_at = None;
     s.close_at = None;
     s.tick_at = None;
     s.held = None;
     s.reveal_at = None;
-    if s.live {
+    if s.live && !s.shown.is_empty() {
         // Hidden until the next lid opening; an empty snapshot follows.
-        let shown: Vec<u64> = s.devices.iter().map(|d| d.address).collect();
+        let shown = s.shown.clone();
         if let Some(core) = backend::get() {
             core.dismiss(&shown);
         }
@@ -251,15 +331,66 @@ fn dismiss(s: &mut PopupState) {
 
 pub(crate) fn bat_of(b: Battery) -> Option<Bat> { b.percent.map(|pct| Bat { pct, charging: b.status == BatteryStatus::Charging }) }
 
-/// Shows the core's content, as `PopupContent.Select` picks it: the nearby offers first, else the
-/// case card of a connected pair. Runs on the core's snapshot thread.
+/// An open tray panel follows the attached pair. Otherwise, a new connection takes
+/// precedence over nearby offers and the case card, even when Windows initiated it.
 pub fn live(snap: &Snapshot) {
     let Some(h) = HANDLE.get() else { return };
     let offers = snap.offers.clone();
     let case = snap.case.clone();
+    let pairs = snap.pairs.clone();
+    let attached = snap.attached.and_then(|id| snap.pair(id)).map(|pair| {
+        let live = snap.live.clone().unwrap_or_default();
+        Device {
+            address: pair.address, name: pair.name.clone(), art: art_of(pair.model.art),
+            left: bat_of(live.left), right: bat_of(live.right),
+            case: bat_of(live.case), headphone: bat_of(live.headphone),
+        }
+    });
+    let controls = snap.live.clone().filter(|_| !snap.limited());
     h.update(move |s, tx| {
+        let old = s.attached.as_ref().map(|d| d.address);
+        let current = attached.as_ref().map(|d| d.address);
+        // Prefer the last attached pair, falling back to the same first pair as Home.
+        let preferred = current.or(old).or_else(|| s.target.as_ref().map(|p| p.address));
+        let target = pairs.iter().find(|p| Some(p.address) == preferred).or_else(|| pairs.first());
+        if target.map(|p| p.address) != s.target.as_ref().map(|p| p.address) || current.is_some() {
+            s.hovering = false;
+            s.pending = None;
+        }
+        s.target = target.cloned();
+        s.attached = attached;
+        s.controls = controls;
+        if current != old {
+            s.dragging = false;
+            s.volume = current.and_then(|_| wair_win::audio::master_volume(None).ok());
+            s.refresh = Some(Instant::now() + Duration::from_millis(250));
+        }
+        if s.quick {
+            s.devices = s.attached.clone().into_iter().collect();
+            schedule(s, tx);
+            return;
+        }
         // A demo on screen keeps it until it closes.
         if !s.live && s.close_at.or(s.connect_at).is_some() {
+            return;
+        }
+        // Keep the same card when the offer disappears as the session attaches.
+        if current.is_some() && (current != old || (s.live && s.view == View::Connected && s.close_at.is_some())) {
+            if current != old {
+                s.close_at = Some(Instant::now() + SUCCESS_FOR);
+                s.connect_at = None;
+                s.tick_at = None;
+                unhold(s);
+                s.live = true;
+                s.preview = false;
+                s.view = View::Connected;
+                s.active = 0;
+                s.shown = current.into_iter().collect();
+                if let Some(h) = HANDLE.get() { h.fade_in(Duration::from_millis(180)); }
+                tx.animated();
+            }
+            s.devices = s.attached.clone().into_iter().collect();
+            schedule(s, tx);
             return;
         }
         let (devices, mut view, presentation): (Vec<Device>, View, u64) = if !offers.is_empty() {
@@ -344,7 +475,7 @@ pub fn live(snap: &Snapshot) {
             }
         }
         let fresh = !s.live || s.shown.is_empty() || addresses != s.shown || presentation != s.case_presentation;
-        if !matches!(view, View::Connecting | View::Connected | View::Failed) && offers.len() < 2 {
+        if offers.len() < 2 || view == View::Several {
             s.active = 0;
         }
         s.live = true;
@@ -360,7 +491,7 @@ pub fn live(snap: &Snapshot) {
         if s.held.is_some() {
             s.close_at = None;
         } else if (view == View::Connected && was != View::Connected) || (view == View::CaseOpen && fresh) {
-            s.close_at = Some(now + SHOWN_FOR);
+            s.close_at = Some(now + if view == View::Connected { SUCCESS_FOR } else { SHOWN_FOR });
         } else if !matches!(view, View::Connected | View::CaseOpen) {
             s.close_at = None;
         }
@@ -396,9 +527,29 @@ fn open_main(s: &mut PopupState) {
 }
 
 /// Runs the timers: connection result, live battery changes, and closing.
-pub fn poll(s: &mut PopupState, _: f64, tx: &mut Tx) -> bool {
+pub fn poll(s: &mut PopupState, clock: f64, tx: &mut Tx) -> bool {
     let now = Instant::now();
-    let mut changed = false;
+    let mut changed = spinning(s);
+    if changed { s.spinner_time = clock; }
+    if s.pending.is_some_and(|until| now >= until) {
+        s.pending = None;
+        changed = true;
+    }
+    if s.quick {
+        let down = wair_win::pointer::button_down();
+        if down && !s.down && !s.dragging && wair_win::pointer::outside_window("wair-pods popup") {
+            dismiss(s);
+            return true;
+        }
+        s.down = down;
+    }
+    if s.live && (s.quick || s.close_at.is_some()) && matches!(s.view, View::Connected | View::CaseOpen)
+        && s.attached.is_some() && !s.dragging && s.refresh.is_none_or(|at| now >= at) {
+        let value = wair_win::audio::master_volume(None).ok();
+        changed = value != s.volume;
+        s.volume = value;
+        s.refresh = Some(now + Duration::from_millis(250));
+    }
     if s.connect_at.is_some_and(|t| now >= t) {
         s.connect_at = None;
         if s.fail_next {
@@ -406,7 +557,7 @@ pub fn poll(s: &mut PopupState, _: f64, tx: &mut Tx) -> bool {
             s.view = View::Failed;
         } else {
             s.view = View::Connected;
-            s.close_at = Some(now + SHOWN_FOR);
+            s.close_at = Some(now + SUCCESS_FOR);
         }
         tx.animated();
         changed = true;
@@ -433,7 +584,7 @@ pub fn poll(s: &mut PopupState, _: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    if s.close_at.is_some_and(|t| now >= t) {
+    if s.close_at.is_some_and(|t| now >= t) && !s.dragging {
         dismiss(s);
     }
     schedule(s, tx);
@@ -443,7 +594,7 @@ pub fn poll(s: &mut PopupState, _: f64, tx: &mut Tx) -> bool {
 // ---- view -------------------------------------------------------------------------------------
 
 pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
-    let p = ui::pal(ui::dark(cx.system_dark()));
+    let p = ui::pal(ui::begin_frame(cx.system_dark()));
     let body = match s.view {
         View::Several => several(s, &p),
         View::Failed => failed(&p),
@@ -484,19 +635,6 @@ fn animation(s: &PopupState, art: &str) -> El {
         Some((_, img)) => e.pixels_fit(img.pixels(), SurfaceFit::Fit),
         None => e,
     }
-}
-
-fn status(view: View, p: &Pal) -> El {
-    let (dot, words) = match view {
-        View::CaseOpen => (Some(ui::green()), t("popup.caseOpen")),
-        View::Connected => (Some(ui::green()), t("popup.connected")),
-        _ => (None, t("status.elsewhere")),
-    };
-    let mut line = row().key("status").gap(6.0).center_y();
-    if let Some(c) = dot {
-        line = line.child(el().size(7.0, 7.0).radius(3.5).fill(c));
-    }
-    line.child(label(&words, 13.0, 520.0, p.ink.alpha(0.6)))
 }
 
 /// The batteries as iOS lays them out: each ring under what it measures (the buds under the buds,
@@ -580,13 +718,54 @@ fn open_main_link(p: &Pal) -> El {
 
 /// The single-device views: case open, offer, connecting, connected.
 fn device(s: &PopupState, p: &Pal) -> El {
-    let Some(d) = s.devices.get(s.active) else { return el() };
+    let Some(d) = s.devices.get(s.active) else {
+        let pair = s.target.as_ref();
+        let busy = retry_busy(s);
+        let ready = pair.is_some() && !busy;
+        let title = t(if busy { "popup.connecting" } else if ready && s.hovering { "popup.connect" } else { "status.notConnected" });
+        let mut button = row().key("reconnect").w(160.0).h(38.0).radius(19.0).center().gap(8.0)
+            .fill(if ready && s.hovering { ui::blue().alpha(0.15) } else { p.subtle })
+            .role("button").label(if ready { t("popup.connect") } else { title.clone() })
+            .disabled(!ready)
+            .on_hover_change(|s: &mut PopupState, inside, _| s.hovering = inside);
+        if busy {
+            button = button.child(ui::connection_spinner(ui::blue(), s.spinner_time));
+        } else if let Some(pair) = pair {
+            let address = pair.address;
+            button = button.on_press(move |s: &mut PopupState, tx: &mut Tx| {
+                if !s.live || !s.quick || s.attached.is_some() || retry_busy(s)
+                    || s.target.as_ref().map(|p| p.address) != Some(address) { return; }
+                // Bridge the delay before the backend reports Connecting.
+                s.pending = Some(Instant::now() + Duration::from_secs(1));
+                crate::command(|core| core.connect(address));
+                tx.wake_after(Duration::ZERO);
+            });
+        }
+        let tint = if busy || (ready && s.hovering) { ui::blue() } else { p.label2 };
+        return col().key("offline").w_full().items_center().gap(10.0).pt(10.0)
+            .child(label(pair.map_or("AirPods", |p| p.name.as_str()), 21.0, 700.0, p.ink).w(238.0).wrap().align(Align::Center))
+            .child(animation(s, pair.map_or("pro", |p| art_of(p.model.art))))
+            .child(button.child(label(&title, 15.0, 550.0, tint)));
+    };
     // The name on top in the close button's row, as iOS has it; a status line only where it tells
     // something (not "Case open" on a card the opening of the case brought up).
     let mut head = col().key("head").w_full().gap(3.0).px(30.0).items_center()
         .child(text(d.name.clone()).font(TextStyle::new(24.0, 760.0)).color(p.ink.alpha(0.96)).align(Align::Center).wrap());
-    if s.view != View::CaseOpen {
-        head = head.child(status(s.view, p));
+    if s.quick {
+        let address = d.address;
+        head = head.child(row().key("disconnect").h(30.0).px(16.0).radius(15.0).center()
+            .fill(ui::green().alpha(0.14)).hover(ui::green().alpha(0.22))
+            .role("button").label(t("home.disconnect"))
+            .on_press(move |s: &mut PopupState| {
+                if s.live && s.attached.as_ref().is_some_and(|d| d.address == address) {
+                    crate::command(|c| c.disconnect(address));
+                }
+                dismiss(s);
+            })
+            .child(label(&t("status.connected"), 13.0, 650.0, ui::green())));
+    } else if matches!(s.view, View::Connected | View::CaseOpen) && s.held.is_none() {
+        let key = if s.view == View::Connected { "popup.connected" } else { "popup.caseOpen" };
+        head = head.child(label(&t(key), 13.0, 550.0, p.label2));
     }
     let mut c = col().key("device").w_full().gap(12.0).items_center()
         .child(head)
@@ -596,21 +775,79 @@ fn device(s: &PopupState, p: &Pal) -> El {
     }
     c = c.child(batteries(d, p));
     match s.view {
+        View::Connected => c = c.child(controls(s, d.address, p)),
+        View::CaseOpen if s.held.is_none() => c = c.child(controls(s, d.address, p)),
         View::Offer => {
             let index = s.active;
             c = c.child(col().key("actions").w_full().gap(8.0).pt(4.0)
                 .child(ui::primary("connect", &t("popup.connect"), false)
                     .on_press(move |s: &mut PopupState, tx: &mut Tx| connect(s, index, tx)))
-                .child(ui::subtle("not-now", &t("popup.notNow"), p).on_press(dismiss)))
-                .child(open_main_link(p));
+                .child(ui::subtle("not-now", &t("popup.notNow"), p).on_press(dismiss)));
         }
         View::Connecting => {
             c = c.child(col().key("actions").w_full().gap(8.0).pt(4.0)
-                .child(ui::primary("connect", &t("popup.connecting"), true))
+                .child(row().key("connect").w_full().h(44.0).radius(22.0).center().gap(8.0)
+                    .fill(ui::blue().alpha(0.75)).disabled(true)
+                    .child(ui::connection_spinner(rune::Color::WHITE, s.spinner_time))
+                    .child(label(&t("popup.connecting"), 15.0, 640.0, rune::Color::WHITE)))
                 .child(ui::subtle("cancel", &t("popup.cancel"), p).on_press(cancel)));
         }
         _ => {}
     }
+    c
+}
+
+fn controls(s: &PopupState, address: u64, p: &Pal) -> El {
+    use wair_core::settings::Capabilities;
+    let simulated = !s.live;
+    let volume = if simulated { Some(42) } else { s.volume.filter(|_| s.attached.as_ref().is_some_and(|d| d.address == address)) };
+    let mut line = row().key("volume").w_full().h(32.0).center_y().gap(8.0);
+    if let Some(value) = volume {
+        let title = tf("mixer.volume", &[("name", "Windows")]);
+        line = line.child(crate::pages::volume_slider(&title, value, move |s: &mut PopupState, v, done| {
+            if simulated || !s.live || s.attached.as_ref().map(|d| d.address) != Some(address) { return; }
+            s.dragging = !done;
+            if s.volume != Some(v) {
+                s.volume = wair_win::audio::master_volume(Some(v)).ok();
+            }
+        }));
+    } else {
+        line = line.child(el().grow(1.0).h(6.0).radius(3.0).fill(p.subtle));
+    }
+    let pct = volume.map_or_else(|| "—".to_string(), |v| format!("{v}%"));
+    let mut c = col().key("controls").w_full().gap(10.0)
+        .child(line.child(label(&pct, 14.0, 620.0, p.ink).w(44.0).align(Align::End)));
+    let (enabled, selected) = if simulated {
+        (crate::MODES.to_vec(), Some(crate::ListeningMode::Transparency))
+    } else if let Some(live) = s.controls.as_ref().filter(|live|
+        live.caps.has(Capabilities::LISTENING_MODE) && s.attached.as_ref().map(|d| d.address) == Some(address)) {
+        (crate::available_modes(live.caps), live.listening_mode)
+    } else {
+        (Vec::new(), None)
+    };
+    let width = ART_W / crate::MODES.len() as f32;
+    let buttons = crate::MODES.into_iter().map(|(mode, key)| {
+        let allowed = enabled.iter().any(|&(m, _)| m == mode);
+        let on = selected == Some(mode);
+        let title = t(key);
+        let tint = if !allowed { p.ink.alpha(0.3) } else if on { ui::blue() } else { p.ink.alpha(0.75) };
+        let button = col().key(key).w(width).items_center().gap(5.0)
+            .role("radio").checked(on).disabled(!allowed).label(title.clone());
+        let button = if !allowed { button } else {
+            button.on_press(move |s: &mut PopupState| {
+                if simulated || !s.live || s.attached.as_ref().map(|d| d.address) != Some(address) { return; }
+                if let Some(live) = s.controls.as_mut() { live.listening_mode = Some(mode); }
+                crate::command(|c| c.command("listening mode", move |session| {
+                    session.address() != address || session.set_listening_mode(mode)
+                }));
+            })
+        };
+        button.child(el().size(42.0, 42.0).radius(21.0).center()
+                .fill(if on { ui::blue().alpha(0.16) } else { p.subtle })
+                .hover(tint.alpha(0.21)).child(icon(crate::mode_icon(mode), 20.0).color(tint)))
+            .child(label(&title, 11.5, 560.0, tint).w(width - 3.0).wrap().align(Align::Center))
+    });
+    c = c.child(row().key("listening").w_full().center().children(buttons));
     c
 }
 
@@ -675,12 +912,87 @@ fn still(s: &mut PopupState, demo: Demo) {
     s.preview = false;
 }
 
+fn offline_scene(s: &mut PopupState, hovering: bool) {
+    still(s, Demo::Nearby);
+    s.devices.clear();
+    s.target = crate::demo_state().snap.pairs.into_iter().next().map(|mut p| {
+        p.conn = backend::Conn::NotConnected;
+        p
+    });
+    s.hovering = hovering;
+}
+
 pub const SCENES: &[Scene] = &[
     ("case-open", |s| still(s, Demo::CaseOpen)),
     ("nearby", |s| still(s, Demo::Nearby)),
     ("connecting", |s| { still(s, Demo::Nearby); s.view = View::Connecting; }),
+    ("offline", |s| offline_scene(s, false)),
+    ("reconnect", |s| offline_scene(s, true)),
+    ("quick", |s| { still(s, Demo::Nearby); s.quick = true; s.view = View::Connected; }),
     ("connected", |s| { still(s, Demo::Nearby); s.view = View::Connected; }),
     ("failed", |s| { still(s, Demo::Fails); s.view = View::Failed; }),
     ("several", |s| still(s, Demo::Several)),
     ("max", |s| still(s, Demo::NearbyMax)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinner_advances_only_while_connecting() {
+        let mut s = PopupState::default();
+        let mut tx = Tx::default();
+        start(&mut s, Demo::Nearby, &mut tx);
+        connect(&mut s, 0, &mut tx);
+        assert!(poll(&mut s, 0.25, &mut tx));
+        assert_eq!(s.spinner_time, 0.25);
+        assert!(poll(&mut s, 0.5, &mut tx));
+        assert_eq!(s.spinner_time, 0.5);
+        cancel(&mut s);
+        assert!(!spinning(&s));
+        s.quick = true;
+        s.devices.clear();
+        s.pending = Some(Instant::now());
+        assert!(spinning(&s));
+        s.quick = false;
+        poll(&mut s, 0.6, &mut tx);
+        assert!(!retry_busy(&s));
+    }
+
+    #[test]
+    fn success_reuses_offer_and_waits_five_seconds() {
+        let mut s = PopupState::default();
+        let mut tx = Tx::default();
+        start(&mut s, Demo::Nearby, &mut tx);
+        let epoch = s.epoch;
+        connect(&mut s, 0, &mut tx);
+        s.connect_at = Some(Instant::now());
+        let before = Instant::now();
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.view, View::Connected);
+        assert_eq!(s.epoch, epoch);
+        let deadline = s.close_at.unwrap();
+        assert!(deadline >= before + Duration::from_secs(5));
+        assert!(deadline <= Instant::now() + Duration::from_secs(5));
+        s.close_at = Some(Instant::now());
+        s.dragging = true;
+        poll(&mut s, 0.0, &mut tx);
+        assert!(s.close_at.is_some());
+        s.dragging = false;
+        poll(&mut s, 0.0, &mut tx);
+        assert!(s.close_at.is_none());
+    }
+
+    #[test]
+    fn failed_offer_keeps_retry_available() {
+        let mut s = PopupState::default();
+        let mut tx = Tx::default();
+        start(&mut s, Demo::Fails, &mut tx);
+        connect(&mut s, 0, &mut tx);
+        s.connect_at = Some(Instant::now());
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.view, View::Failed);
+        assert!(s.close_at.is_none());
+    }
+}

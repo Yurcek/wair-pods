@@ -349,7 +349,7 @@
     "toast.action.reconnect": "重新連接",
     "toast.action.tryAgain": "再試一次",
     "toast.action.openSettings": "開啟設定",
-    "tray.open": "開啟 wair-pods",
+    "tray.open": "設定",
     "tray.startup": "隨 Windows 啟動",
     "tray.quit": "結束 wair-pods",
     "popup.connect": "連接",

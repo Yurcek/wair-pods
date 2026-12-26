@@ -156,7 +156,11 @@ impl Range {
 /// A slider in the tone volume row's look (a 6-point track, blue up to the value) with Apple's
 /// white knob: drag or click it, or step it with the arrow keys. `change(state, value, done)`
 /// runs while dragging with `done` false, and once more when the value is let go (or stepped).
-fn slider(key: &str, a11y: &str, value: i32, range: Range, change: impl Fn(&mut State, i32, bool) + Clone + 'static) -> El {
+pub(super) fn volume_slider<S: 'static>(title: &str, value: i32, change: impl Fn(&mut S, i32, bool) + Clone + 'static) -> El {
+    slider("master", title, value, Range { min: 0, max: 100, step: 1 }, change)
+}
+
+fn slider<S: 'static>(key: &str, a11y: &str, value: i32, range: Range, change: impl Fn(&mut S, i32, bool) + Clone + 'static) -> El {
     let share = range.share(value);
     let drag = change.clone();
     let track = |part: &str, grow: f32, fill: Color| {
@@ -164,7 +168,7 @@ fn slider(key: &str, a11y: &str, value: i32, range: Range, change: impl Fn(&mut 
     };
     row().key(key.to_string()).grow(1.0).min_w(0.0).h(28.0).center_y()
         .role("slider").label(a11y).range_value(f64::from(value), f64::from(range.min), f64::from(range.max))
-        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+        .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
                 d.data = value as f32;
                 drag(s, range.at(d.x, d.w), false);
@@ -176,7 +180,7 @@ fn slider(key: &str, a11y: &str, value: i32, range: Range, change: impl Fn(&mut 
             Phase::Up if d.cancelled() => drag(s, d.data as i32, true),
             Phase::Up => drag(s, range.at(d.x, d.w), true),
         })
-        .on_step(move |s: &mut State, delta, _| change(s, (value + delta * range.step).clamp(range.min, range.max), true))
+        .on_step(move |s: &mut S, delta, _| change(s, (value + delta * range.step).clamp(range.min, range.max), true))
         .child(track("fill", share, blue()))
         .child(el().key(format!("{key}-knob")).size(KNOB, KNOB).radius(KNOB / 2.0).fill(Color::WHITE)
             .box_shadow(Shadow::core_animation(0.0, 1.5, 4.0, Color::BLACK.alpha(0.22))))
@@ -628,7 +632,7 @@ fn duck_row(address: u64, percent: i32) -> El {
     col().key("duck-row").w_full().px(16.0).py(12.0).gap(10.0)
         .child(texts(&title, Some(&t("features.duckDesc"))))
         .child(row().w_full().gap(12.0).center_y()
-            .child(slider("duck", &title, percent, range, move |s, v, done| {
+            .child(slider("duck", &title, percent, range, move |s: &mut State, v, done| {
                 let slide = Slide::Duck(address, v);
                 slide.patch(&mut s.snap);
                 s.slide = (!done).then_some(slide);
@@ -988,7 +992,7 @@ fn mixer_row(d: &MixerItem) -> El {
         let a11y = tf("mixer.volume", &[("name", &d.name)]);
         let range = Range { min: 0, max: 100, step: 1 };
         cell = cell.child(row().key(format!("mixer-volume-{id}")).w_full().px(16.0).pb(10.0).gap(12.0).center_y()
-            .child(slider(&format!("mixer-slider-{id}"), &a11y, d.volume, range, move |s, v, done| {
+            .child(slider(&format!("mixer-slider-{id}"), &a11y, d.volume, range, move |s: &mut State, v, done| {
                 let slide = Slide::Mixer(id.clone(), v);
                 slide.patch(&mut s.snap);
                 s.slide = (!done).then_some(slide);
@@ -1073,7 +1077,7 @@ fn overlay_size_row(scale: i32) -> El {
     col().key("overlay-size-row").w_full().px(16.0).py(12.0).gap(10.0)
         .child(texts(&title, None))
         .child(row().w_full().gap(12.0).center_y()
-            .child(slider("overlay-size", &title, scale, range, move |s, v, done| {
+            .child(slider("overlay-size", &title, scale, range, move |s: &mut State, v, done| {
                 let slide = Slide::HeartScale(v);
                 slide.patch(&mut s.snap);
                 s.slide = (!done).then_some(slide);

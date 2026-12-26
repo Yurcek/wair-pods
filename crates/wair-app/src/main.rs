@@ -120,6 +120,7 @@ impl Page {
 }
 
 struct State {
+    spinner_time: f64,
     snap: Snapshot,
     page: Page,
     /// The pair the window shows; the attached one whenever that changes.
@@ -138,6 +139,7 @@ struct State {
 
 fn state() -> State {
     State {
+        spinner_time: 0.0,
         snap: Snapshot::default(),
         page: Page::Home,
         selected: None,
@@ -288,7 +290,7 @@ fn device_card(s: &State, d: &Pair, p: &ui::Pal) -> El {
         Conn::Connecting => row().key("connect").h(34.0).px(20.0).gap(8.0).center().radius(17.0).continuous_corners()
             .fill(ui::fill()).role("button").label(t("popup.cancel"))
             .on_press(move |_: &mut State| command(|c| c.cancel_connect(address)))
-            .child(ui::spinner(blue()))
+            .child(ui::connection_spinner(blue(), s.spinner_time))
             .child(label(&t("popup.cancel"), 15.0, 600.0, blue())),
         _ => ui::primary("connect", &t("home.connect"), false).w(160.0)
             .on_press(move |_: &mut State| command(|c| c.connect(address))),
@@ -312,6 +314,16 @@ const MODES: [(ListeningMode, &str); 4] = [
     (ListeningMode::NoiseCancellation, "nc.noiseCancellation"),
 ];
 
+fn available_modes(caps: Capabilities) -> Vec<(ListeningMode, &'static str)> {
+    MODES.iter().copied()
+        .filter(|(m, _)| match m {
+            ListeningMode::Off => caps.has(Capabilities::ALLOW_OFF),
+            ListeningMode::Adaptive => caps.has(Capabilities::ADAPTIVE),
+            _ => true,
+        })
+        .collect()
+}
+
 /// `width`: the content's, so the modes span it like the groups below.
 fn noise_control(s: &State, width: f32, p: &ui::Pal) -> Option<El> {
     let w = width;
@@ -319,13 +331,7 @@ fn noise_control(s: &State, width: f32, p: &ui::Pal) -> Option<El> {
     if !live.caps.has(Capabilities::LISTENING_MODE) {
         return None;
     }
-    let modes: Vec<_> = MODES.iter().copied()
-        .filter(|(m, _)| match m {
-            ListeningMode::Off => live.caps.has(Capabilities::ALLOW_OFF),
-            ListeningMode::Adaptive => live.caps.has(Capabilities::ADAPTIVE),
-            _ => true,
-        })
-        .collect();
+    let modes = available_modes(live.caps);
     let seg = (w - 8.0) / modes.len() as f32;
     let at = modes.iter().position(|(m, _)| Some(*m) == live.listening_mode);
     let mut track = surface(el().key("modes").size(w, 68.0), 12.0, p);
@@ -726,7 +732,12 @@ fn state_from(snap: Snapshot) -> State {
 }
 
 /// Clears the toast once its time is up.
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    let spinning = shown(s).is_some_and(|d| d.conn == Conn::Connecting);
+    if spinning {
+        s.spinner_time = clock;
+        tx.wake_after(Duration::ZERO);
+    }
     match s.toast {
         Some((_, at)) if at.elapsed() >= TOAST_FOR => {
             s.toast = None;
@@ -734,9 +745,9 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         Some((_, at)) => {
             tx.wake_after(TOAST_FOR.saturating_sub(at.elapsed()));
-            false
+            spinning
         }
-        None => false,
+        None => spinning,
     }
 }
 
@@ -991,7 +1002,7 @@ fn main() {
         let app = handle.clone();
         let hotkey_main = handle.clone();
         let tray = Tray::new(TraySpec::new(APP_ID, "wair-pods", icon).tooltip("wair-pods").menu(tray_menu()), move |event| match event {
-            TrayEvent::Activate { .. } => app.open(),
+            TrayEvent::Activate { .. } => popup::toggle(),
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => app.open(),
                 "startup" => {

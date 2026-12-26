@@ -30,6 +30,21 @@ fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
+/// Resolve the current default output each time, including after a Bluetooth handoff.
+pub fn master_volume(percent: Option<i32>) -> windows::core::Result<i32> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    let devices = enumerator()?;
+    // SAFETY: both interfaces stay alive for these calls. No event context is needed.
+    unsafe {
+        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        if let Some(value) = percent {
+            volume.SetMasterVolumeLevelScalar(value.clamp(0, 100) as f32 / 100.0, std::ptr::null())?;
+        }
+        Ok((volume.GetMasterVolumeLevelScalar()? * 100.0).round() as i32)
+    }
+}
+
 fn other(e: windows::core::Error) -> io::Error { io::Error::other(e) }
 
 fn container_of(endpoint: &IMMDevice) -> Option<GUID> {
