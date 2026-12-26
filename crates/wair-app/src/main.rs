@@ -312,6 +312,16 @@ const MODES: [(ListeningMode, &str); 4] = [
     (ListeningMode::NoiseCancellation, "nc.noiseCancellation"),
 ];
 
+fn available_modes(caps: Capabilities) -> Vec<(ListeningMode, &'static str)> {
+    MODES.iter().copied()
+        .filter(|(m, _)| match m {
+            ListeningMode::Off => caps.has(Capabilities::ALLOW_OFF),
+            ListeningMode::Adaptive => caps.has(Capabilities::ADAPTIVE),
+            _ => true,
+        })
+        .collect()
+}
+
 /// `width`: the content's, so the modes span it like the groups below.
 fn noise_control(s: &State, width: f32, p: &ui::Pal) -> Option<El> {
     let w = width;
@@ -319,13 +329,7 @@ fn noise_control(s: &State, width: f32, p: &ui::Pal) -> Option<El> {
     if !live.caps.has(Capabilities::LISTENING_MODE) {
         return None;
     }
-    let modes: Vec<_> = MODES.iter().copied()
-        .filter(|(m, _)| match m {
-            ListeningMode::Off => live.caps.has(Capabilities::ALLOW_OFF),
-            ListeningMode::Adaptive => live.caps.has(Capabilities::ADAPTIVE),
-            _ => true,
-        })
-        .collect();
+    let modes = available_modes(live.caps);
     let seg = (w - 8.0) / modes.len() as f32;
     let at = modes.iter().position(|(m, _)| Some(*m) == live.listening_mode);
     let mut track = surface(el().key("modes").size(w, 68.0), 12.0, p);
@@ -991,7 +995,7 @@ fn main() {
         let app = handle.clone();
         let hotkey_main = handle.clone();
         let tray = Tray::new(TraySpec::new(APP_ID, "wair-pods", icon).tooltip("wair-pods").menu(tray_menu()), move |event| match event {
-            TrayEvent::Activate { .. } => app.open(),
+            TrayEvent::Activate { .. } => popup::toggle(),
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => app.open(),
                 "startup" => {
