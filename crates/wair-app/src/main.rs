@@ -120,6 +120,7 @@ impl Page {
 }
 
 struct State {
+    spinner_time: f64,
     snap: Snapshot,
     page: Page,
     /// The pair the window shows; the attached one whenever that changes.
@@ -138,6 +139,7 @@ struct State {
 
 fn state() -> State {
     State {
+        spinner_time: 0.0,
         snap: Snapshot::default(),
         page: Page::Home,
         selected: None,
@@ -288,7 +290,7 @@ fn device_card(s: &State, d: &Pair, p: &ui::Pal) -> El {
         Conn::Connecting => row().key("connect").h(34.0).px(20.0).gap(8.0).center().radius(17.0).continuous_corners()
             .fill(ui::fill()).role("button").label(t("popup.cancel"))
             .on_press(move |_: &mut State| command(|c| c.cancel_connect(address)))
-            .child(ui::spinner(blue()))
+            .child(ui::connection_spinner(blue(), s.spinner_time))
             .child(label(&t("popup.cancel"), 15.0, 600.0, blue())),
         _ => ui::primary("connect", &t("home.connect"), false).w(160.0)
             .on_press(move |_: &mut State| command(|c| c.connect(address))),
@@ -730,7 +732,12 @@ fn state_from(snap: Snapshot) -> State {
 }
 
 /// Clears the toast once its time is up.
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    let spinning = shown(s).is_some_and(|d| d.conn == Conn::Connecting);
+    if spinning {
+        s.spinner_time = clock;
+        tx.wake_after(Duration::ZERO);
+    }
     match s.toast {
         Some((_, at)) if at.elapsed() >= TOAST_FOR => {
             s.toast = None;
@@ -738,9 +745,9 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         Some((_, at)) => {
             tx.wake_after(TOAST_FOR.saturating_sub(at.elapsed()));
-            false
+            spinning
         }
-        None => false,
+        None => spinning,
     }
 }
 

@@ -214,6 +214,13 @@ pub fn battery_ring(pct: u8, charging: bool, p: &Pal) -> El {
 
 // ---- buttons ----------------------------------------------------------------------------------
 
+/// Draw the arc at the current frame angle even when the overlay skips transform animations.
+pub fn connection_spinner(c: Color, seconds: f64) -> El {
+    let angle = (seconds.rem_euclid(0.9) / 0.9) as f32 * TAU;
+    el().key("connection-spinner").size(16.0, 16.0)
+        .shape(Shape::new().stroke(arc(8.0, 6.5, angle, angle + PI * 1.45), 2.2, c))
+}
+
 /// A small spinning arc for busy buttons.
 pub fn spinner(c: Color) -> El {
     el().size(16.0, 16.0)
