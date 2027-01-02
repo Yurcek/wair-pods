@@ -61,6 +61,8 @@ const MIC_ON_REPORT_MS: i64 = 400;
 const FIRST_AUDIO_MS: i64 = 1000;
 const START_TRIES: u32 = 5;
 const NO_AUDIO_GIVE_UP_MS: i64 = 5000;
+// After the normal startup budget, allow two fresh attempts for a transiently busy link.
+const RECOVERY_DELAYS_MS: [i64; 2] = [5000, 15000];
 // HD voice: the service sets up the voice link itself and reports when no codec works, so 0xF1 is
 // not resent while it does; nothing decoded within the 0x58 stream's whole no-audio budget is a
 // problem.
@@ -303,6 +305,7 @@ struct State {
     start_failed: bool,
     /// STARTs since the wait for audio began (begin_wait, or a stall re-send).
     start_tries: u32,
+    recoveries: usize,
     /// No audio after START_TRIES STARTs, until audio comes or a new wait begins.
     no_audio: bool,
     fault_code: Option<&'static str>,
@@ -463,6 +466,7 @@ impl MicPipeline {
                     started: false,
                     start_failed: false,
                     start_tries: 0,
+                    recoveries: 0,
                     no_audio: false,
                     fault_code: None,
                     last_start: 0,
@@ -905,6 +909,7 @@ impl Inner {
         }
         self.flush.store(true, Ordering::SeqCst);
         if st.start_sent {
+            st.recoveries = 0;
             // Streaming already (low mic latency): the timer checks at once that audio still comes.
             st.start_tries = 0;
             st.no_audio = false;
@@ -960,6 +965,29 @@ impl Inner {
             self.try_start_locked(&mut st, &session, "Hands-Free hold ended");
             return;
         }
+        if st.no_audio {
+            // A late decoded packet cancels the pending recovery in on_decoded.
+            if !matches!(st.fault_code, Some("M5" | "M6")) || st.recoveries >= RECOVERY_DELAYS_MS.len() {
+                return;
+            }
+            let voice = st.hd_voice;
+            if !voice && !st.settings.disable_hands_free && self.host.hands_free_mic_in_use(session.address()) {
+                let audio = st.hands_free_audio;
+                self.set_hands_free_locked(&mut st, audio, true, "Hands-Free mic");
+                return;
+            }
+            st.recoveries += 1;
+            st.no_audio = false;
+            st.started = false;
+            st.mic_on = false;
+            // One START per recovery, not another burst of five. Keep the same source and device.
+            st.start_tries = START_TRIES - 1;
+            self.queue_write(&session, WriteKind::Stop { voice }, None);
+            self.send_start_locked(&mut st, &session, now, "recovering missing microphone audio");
+            self.update_status_locked(&mut st, "retrying microphone");
+            self.arm_locked(&mut st, if voice { VOICE_NO_AUDIO_MS } else { NO_AUDIO_GIVE_UP_MS });
+            return;
+        }
         if st.hd_voice {
             self.check_voice_locked(&mut st, &session, now);
             return;
@@ -968,6 +996,7 @@ impl Inner {
         let silent = now - last_audio;
         let mut since_start = now - st.last_start;
         if last_audio > st.last_start {
+            st.recoveries = 0;
             // Audio flowed since the last START: re-send only when it stalled.
             if silent >= STALL_AFTER_MS && since_start >= RESTART_EVERY_MS {
                 st.start_tries = 0;
@@ -995,9 +1024,20 @@ impl Inner {
             self.arm_locked(&mut st, NO_AUDIO_GIVE_UP_MS - since_start);
             return;
         }
-        log::warn!(target: "mic", "no audio from the AirPods after {START_TRIES} STARTs, giving up until audio comes or capture starts again");
+        self.missing_audio_locked(&mut st, "no audio from the AirPods");
+    }
+
+    fn missing_audio_locked(&self, st: &mut State, reason: &str) {
         st.no_audio = true;
-        self.update_status_locked(&mut st, "no audio from the AirPods");
+        self.update_status_locked(st, reason);
+        if matches!(st.fault_code, Some("M5" | "M6"))
+            && let Some(&delay) = RECOVERY_DELAYS_MS.get(st.recoveries)
+        {
+            log::warn!(target: "mic", "{reason}; retry in {delay} ms");
+            self.arm_locked(st, delay);
+        } else {
+            log::warn!(target: "mic", "{reason}; waiting for audio or a new capture");
+        }
     }
 
     /// HD voice: restarts the voice link when its audio stalled; nothing within VOICE_NO_AUDIO_MS
@@ -1007,6 +1047,7 @@ impl Inner {
         let silent = now - last_audio;
         let since_start = now - st.last_start;
         if last_audio > st.last_start {
+            st.recoveries = 0;
             // The voice link carries packets even in silence, so a gap is a stall.
             if silent >= STALL_AFTER_MS && since_start >= RESTART_EVERY_MS {
                 log::info!(target: "mic", "voice link stop sent to {} (stalled {silent} ms)", mac::format(session.address()));
@@ -1022,9 +1063,7 @@ impl Inner {
             self.arm_locked(st, VOICE_NO_AUDIO_MS - since_start);
             return;
         }
-        log::warn!(target: "mic", "no HD voice audio {since_start} ms after the voice link start, giving up until audio comes or capture starts again");
-        st.no_audio = true;
-        self.update_status_locked(st, "no HD voice audio");
+        self.missing_audio_locked(st, "no HD voice audio");
     }
 
     /// Read loop: handles the audio state report and queues audio packets for the mic thread.
@@ -1116,7 +1155,7 @@ impl Inner {
             && (!st.started || st.start_failed || st.no_audio || st.voice_failed)
         {
             if st.no_audio {
-                // The give-up stopped the timer: watch for stalls again.
+                // Replace any pending recovery with the normal stall watch.
                 self.arm_locked(&mut st, STALL_AFTER_MS);
             }
             st.started = true;
@@ -1326,6 +1365,7 @@ impl Inner {
 
     fn begin_wait_locked(&self, st: &mut State, now: i64, reason: &str) {
         st.start_tries = 0;
+        st.recoveries = 0;
         st.no_audio = false;
         self.last_audio.store(now, Ordering::SeqCst);
         let wait = start_wait_ms(st);

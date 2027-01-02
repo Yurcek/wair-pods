@@ -515,7 +515,7 @@ fn a_decoder_that_cannot_load_is_m1_until_the_next_session() {
 }
 
 #[test]
-fn start_is_resent_without_audio_then_gives_up_with_m5_until_audio_comes() {
+fn m5_schedules_recovery_but_late_audio_cancels_it() {
     let h = harness();
     let s = FakeSession::new(STEREO);
     h.attach(&s, &settings());
@@ -540,7 +540,7 @@ fn start_is_resent_without_audio_then_gives_up_with_m5_until_audio_comes() {
     h.advance(1);
     assert_eq!(h.status(), MicStatus::Problem);
     assert_eq!(h.p.fault_code(), Some("M5"));
-    assert_eq!(h.inner().lock().timer_due, None, "given up");
+    assert_eq!(h.inner().lock().timer_due, Some(h.clock.now_ms() + RECOVERY_DELAYS_MS[0]));
     assert_eq!(s.starts(), START_TRIES as usize);
     // Audio comes: Live, and the stall watch is back.
     h.audio(&[(0, &[10])]);
@@ -933,4 +933,51 @@ fn the_real_decoder_loads_and_rejects_garbage_without_harm() {
     assert_ne!(h.status(), MicStatus::Problem);
     assert_eq!(h.p.fault_code(), None);
     assert!(h.out.pcm().iter().all(|(p, _)| p.len() <= PCM_CAPACITY));
+}
+
+#[test]
+fn m5_recovery_is_bounded_and_late_audio_still_works() {
+    let h = harness();
+    let s = FakeSession::new(STEREO);
+    h.attach(&s, &settings());
+    h.capture(CaptureState::Capturing);
+    h.advance(120_000);
+    assert_eq!(h.p.fault_code(), Some("M5"));
+    assert_eq!(s.starts(), START_TRIES as usize + RECOVERY_DELAYS_MS.len());
+    assert_eq!(s.stops(), RECOVERY_DELAYS_MS.len());
+    assert_eq!(h.inner().lock().timer_due, None);
+    h.audio(&[(0, &[10])]);
+    assert_eq!(h.status(), MicStatus::Live);
+    assert_eq!(h.p.fault_code(), None);
+}
+
+#[test]
+fn m6_reopens_voice_only_and_recovers_without_restarting_capture() {
+    let h = harness();
+    let s = FakeSession::new(NO_STEREO);
+    h.attach(&s, &hd());
+    h.capture(CaptureState::Capturing);
+    h.event(Event::VoiceLink(link(VoiceLinkState::Failed)));
+    h.advance(VOICE_NO_AUDIO_MS + RECOVERY_DELAYS_MS[0]);
+    assert_eq!((s.voice(false), s.voice(true), s.starts()), (1, 2, 0));
+    h.advance(50);
+    h.event(Event::VoiceLink(link(VoiceLinkState::Up)));
+    h.event(Event::VoiceData(&[10]));
+    assert_eq!(h.status(), MicStatus::Live);
+    assert_eq!(h.p.fault_code(), None);
+}
+
+#[test]
+fn stopping_capture_or_detaching_cancels_pending_recovery() {
+    for detach in [false,true] {
+        let h = harness();
+        let s = FakeSession::new(NO_STEREO);
+        h.attach(&s, &hd());
+        h.capture(CaptureState::Capturing);
+        h.advance(VOICE_NO_AUDIO_MS);
+        assert_eq!(h.p.fault_code(), Some("M6"));
+        if detach { h.p.detached(PAIR); } else { h.capture(CaptureState::Idle); }
+        h.advance(60_000);
+        assert_eq!(s.voice(true), 1);
+    }
 }
