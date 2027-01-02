@@ -22,6 +22,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInstallParamsW, SetupDiGetSelectedDriverW, SetupDiOpenDeviceInfoW,
     SetupDiSetDeviceInstallParamsW, SetupDiSetDeviceRegistryPropertyW, SetupDiSetSelectedDriverW,
 };
+use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -45,6 +46,8 @@ const AAP_PREFIX: &str = r"BTHENUM\{74EC2172-0BAD-4D01-8F77-997B2BE0722A}";
 /// WinUSB interface for a combined device's function, as the hub publishes `USB_DEVICE_INTERFACE`
 /// only for whole devices.
 const FUNCTION_INTERFACE: &str = "{7b3c9a52-6e1d-4f0b-9c2a-5d8e1f4a6b37}";
+// The same interface class that bind_win_usb registers in DeviceInterfaceGUIDs.
+const FUNCTION_INTERFACE_GUID: GUID = GUID::from_u128(0x7b3c9a52_6e1d_4f0b_9c2a_5d8e1f4a6b37);
 const PAIRED_DEVICES_KEY: &str = r"SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices";
 
 const CM_LOCATE_DEVNODE_PHANTOM: u32 = 1;
@@ -121,6 +124,50 @@ pub(crate) fn device_path(instance_id: &str) -> String {
             USB_DEVICE_INTERFACE
         }
     )
+}
+
+/// Query again on each open attempt: a rebind or re-plug may replace the interface.
+/// Never use another instance of the same model, including the virtual adapter.
+pub(crate) fn device_paths(instance_id: &str) -> Vec<String> {
+    let class = if is_function(instance_id) { FUNCTION_INTERFACE_GUID } else { GUID_DEVINTERFACE_USB_DEVICE };
+    let present = interfaces(&class, Some(instance_id));
+    paths_for_instance(instance_id, present, interface_instance)
+}
+
+fn paths_for_instance(id: &str, present: Vec<String>, owner: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for path in present {
+        if !paths.iter().any(|p| p.eq_ignore_ascii_case(&path))
+            && owner(&path).is_some_and(|other| other.eq_ignore_ascii_case(id))
+        {
+            paths.push(path);
+        }
+    }
+    // Keep the previous exact-instance name as a fallback while PnP is settling.
+    let fallback = device_path(id);
+    if !paths.iter().any(|p| p.eq_ignore_ascii_case(&fallback))
+        && owner(&fallback).is_none_or(|other| other.eq_ignore_ascii_case(id))
+    {
+        paths.push(fallback);
+    }
+    paths
+}
+
+/// Prefer the first reported error over an unrelated failure of the fallback name.
+pub(crate) fn try_paths<T>(
+    paths: &[String],
+    stopping: impl Fn() -> bool,
+    mut open: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut first = None;
+    for path in paths {
+        if stopping() { return Err(io::ErrorKind::Interrupted.into()); }
+        match open(path) {
+            Ok(device) => return Ok(device),
+            Err(e) => { first.get_or_insert(e); }
+        }
+    }
+    Err(first.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no WinUSB path for this adapter instance")))
 }
 
 fn locate(instance_id: &str, flags: u32) -> Option<u32> {
@@ -1041,6 +1088,51 @@ mod tests {
             device_path(r"USB\VID_0E8D&PID_0616&MI_00\7&1234&0&0000"),
             r"\\?\USB#VID_0E8D&PID_0616&MI_00#7&1234&0&0000#{7b3c9a52-6e1d-4f0b-9c2a-5d8e1f4a6b37}"
         );
+    }
+
+    #[test]
+    fn winusb_classes_match_the_registered_interface_names() {
+        for (class, name) in [(FUNCTION_INTERFACE_GUID, FUNCTION_INTERFACE), (GUID_DEVINTERFACE_USB_DEVICE, USB_DEVICE_INTERFACE)] {
+            let tail = u64::from_be_bytes(class.data4);
+            let text = format!(
+                "{{{:08x}-{:04x}-{:04x}-{:04x}-{:012x}}}",
+                class.data1, class.data2, class.data3, tail >> 48, tail & 0xFFFF_FFFF_FFFF
+            );
+            assert_eq!(text, name);
+        }
+    }
+
+    #[test]
+    fn winusb_paths_prefer_live_interfaces_only_for_the_requested_instance() {
+        let id = r"USB\VID_0BDA&PID_5852\5&ABC&0&1";
+        let fallback = device_path(id);
+        let paths = paths_for_instance(id, vec!["virtual".into(), "live".into(), "LIVE".into(), "gone".into()], |p| match p {
+            "virtual" => Some(r"USB\VID_0BDA&PID_5852\WPODS1234".into()),
+            "live" => Some(id.to_lowercase()),
+            _ => None,
+        });
+        assert_eq!(paths, ["live", &fallback]);
+        assert_eq!(paths_for_instance(id, vec![], |_| None), std::slice::from_ref(&fallback));
+        assert_eq!(paths_for_instance(id, vec![fallback.to_lowercase()], |_| Some(id.into())), [fallback.to_lowercase()]);
+        assert!(paths_for_instance(id, vec![], |_| Some("different".into())).is_empty());
+    }
+
+    #[test]
+    fn winusb_paths_stop_on_success_or_cancellation_and_preserve_the_first_error() {
+        let paths = ["current".into(), "alternate".into(), "fallback".into()];
+        let attempt = |path: &str| match path {
+            "current" => Err(io::Error::from_raw_os_error(433)),
+            "alternate" => Ok(42),
+            _ => panic!("not needed"),
+        };
+        assert_eq!(try_paths(&paths, || false, attempt).unwrap(), 42);
+        let stop = std::cell::Cell::new(false);
+        let error = try_paths(&paths, || stop.get(), |p| { stop.set(true); attempt(p) }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let error = try_paths(&paths, || false, |p| {
+            Err::<(), _>(io::Error::from_raw_os_error(if p == "current" { 433 } else { 2 }))
+        }).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(433));
     }
 
     #[test]

@@ -1261,20 +1261,21 @@ impl Inner {
 
     /// WinUSB's device interface appears a moment after the bind.
     fn open_radio(&self, id: &str) -> io::Result<WinUsbDevice> {
-        let path = radio_driver::device_path(id);
         let serial = radio_serial(id);
+        let function = radio_driver::is_function(id);
         let mut i = 0;
         loop {
-            match WinUsbDevice::open(&path, radio_driver::is_function(id), &serial) {
-                Ok(d) => return Ok(d),
-                Err(e) if i < 30 && !self.stopping() => {
-                    if i == 0 {
-                        log::info!(target: "radio", "waiting for WinUSB ({})", e.raw_os_error().unwrap_or(0));
-                    }
-                    thread::sleep(Duration::from_millis(500));
-                }
-                Err(e) => return Err(e),
+            if self.stopping() { return Err(io::ErrorKind::Interrupted.into()); }
+            let paths = radio_driver::device_paths(id);
+            let error = match radio_driver::try_paths(&paths, || self.stopping(), |path| WinUsbDevice::open(path, function, &serial)) {
+                Ok(device) => return Ok(device),
+                Err(e) => e,
+            };
+            if i == 0 || i == 30 {
+                log::info!(target: "radio", "WinUSB open attempt {}/31, {} candidate path(s): {error}", i + 1, paths.len());
             }
+            if i == 30 || self.stopping() { return Err(error); }
+            drop(self.wait_signals(Some(Duration::from_millis(500)), |s| s.stop));
             i += 1;
         }
     }
