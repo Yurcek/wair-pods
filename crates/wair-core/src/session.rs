@@ -111,6 +111,7 @@ const KEYS_TIMEOUT_MS: u64 = 3000;
 /// itself and is reopened.
 const INITIAL_REPORT_WINDOW_MS: u64 = 1000;
 const INITIAL_REPORT_TIMEOUT_MS: u64 = 60_000;
+const MAX_NOTIFICATION_RETRY_MS: u64 = 5_000;
 const HEART_RATE_FIRST_READING_MS: u64 = 12_000;
 const HEART_RATE_ATTEMPTS: usize = 3;
 /// Readings come every second; this long without one means the stream ended (issue #53: the pair
@@ -685,7 +686,18 @@ impl Inner {
     /// Ends the initial report 1 s after the first 0x09 setting; without one in time the session
     /// closes itself.
     fn finish_initial_report(self: &Arc<Self>) -> Result<(), Closed> {
-        if !self.wait_for(self.timings.ms(INITIAL_REPORT_TIMEOUT_MS), |s| s.first_setting)? {
+        let deadline = Instant::now() + self.timings.ms(INITIAL_REPORT_TIMEOUT_MS);
+        // A Max can wake without a case event. Repeat the subscription once on
+        // the same channel. A battery packet alone is not a settings report.
+        if !self.wait_for(self.timings.ms(MAX_NOTIFICATION_RETRY_MS), |s| s.first_setting)? {
+            let is_max = lock(&self.state).model_number.as_deref()
+                .and_then(models::from_model_number).is_some_and(|model| model.single_battery);
+            if is_max {
+                log::info!("init: AirPods Max still awaiting settings, retrying notifications");
+                self.write(&aap::request_notifications(self.persist.ear_detection(self.address)));
+            }
+        }
+        if !self.wait_for(deadline.saturating_duration_since(Instant::now()), |s| s.first_setting)? {
             log::warn!("init: no 0x09 setting within 60 s; closing the session");
             self.close_without_initial_report();
             return Ok(());

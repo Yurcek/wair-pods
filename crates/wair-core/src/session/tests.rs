@@ -457,3 +457,44 @@ fn without_off_keeps_two_modes() {
     assert_eq!(without_off(StemModes(0x09)), StemModes(0x0C));
     assert_eq!(without_off(StemModes(0x0E)), StemModes(0x0E));
 }
+
+#[test]
+fn max_recovers_a_missed_notification_request_without_reopening_audio() {
+    for model in ["A2096", "A3184", "A3454"] {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let reply: Reply = Box::new(move |m| {
+            if m == aap::HANDSHAKE {
+                vec![data(&packet(0x04, &[1, aap::component::HEADPHONE, 1, 78, 2, 1]))]
+            } else if m == aap::request_notifications(false)
+                && attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1
+            {
+                vec![data(&set(setting::LISTENING_MODE, 2))]
+            } else { vec![] }
+        });
+        let rig = Rig::start(reply, FakeStore::with(model, |s| s.ear_detection = Some(false)));
+        eventually("report or timeout", || rig.session.state().initial_report_done() || rig.seen().iter().any(|e| matches!(e, Seen::Ended(_))));
+        assert!(rig.session.state().initial_report_done(), "{model}");
+        assert_eq!(rig.session.state().headphone_battery().percent, Some(78));
+        assert_eq!(rig.pair.written().iter().filter(|m| m.as_slice() == aap::HANDSHAKE).count(), 1);
+    }
+}
+
+#[test]
+fn max_battery_alone_does_not_confirm_control_or_retry_forever() {
+    let reply: Reply = Box::new(|m| {
+        if m == aap::HANDSHAKE || m.get(4) == Some(&0x0F) {
+            vec![data(&packet(0x04, &[1, aap::component::HEADPHONE, 1, 70, 2, 1]))]
+        } else { vec![] }
+    });
+    let rig = Rig::start(reply, FakeStore::with("A2096", |_| {}));
+    assert_eq!(rig.session.wait(), SessionEnd::NoInitialReport);
+    assert!(!rig.session.state().initial_report_done());
+    assert_eq!(rig.pair.written().iter().filter(|m| m.get(4) == Some(&0x0F)).count(), 2);
+}
+
+#[test]
+fn max_initial_settings_suppress_the_extra_request() {
+    let rig = Rig::start(airpods(), FakeStore::with("A3184", |_| {}));
+    rig.attached();
+    assert_eq!(rig.pair.written().iter().filter(|m| m.get(4) == Some(&0x0F)).count(), 1);
+}
