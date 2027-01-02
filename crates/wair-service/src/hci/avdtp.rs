@@ -21,7 +21,7 @@ const AVDTP_ABORT: u8 = 0x0A;
 const AVDTP_ANSWER_TIMEOUT_MS: u64 = 1000;
 /// AVDTP error BAD_STATE: the stream is not in a state the command applies to.
 const AVDTP_BAD_STATE: u8 = 0x31;
-/// How often a command of ours the AirPods refuse is sent again, and how long after the refusal.
+/// Retry budget and delay for a refusal or a missing START answer.
 const OWN_AVDTP_RETRIES: u8 = 2;
 const OWN_AVDTP_RETRY_MS: u64 = 300;
 
@@ -44,7 +44,7 @@ pub(crate) struct AvdtpState {
     pub(crate) own_label: i32,
     /// Signal of our command waiting for its answer (an answer must carry the same).
     pub(crate) own_signal: u8,
-    /// Times our current command may still be sent again after a refusal.
+    /// Times our current command may still be sent again.
     pub(crate) own_retries: u8,
     /// Our commands sent so far, so a timeout only acts for the command it was started for.
     pub(crate) own_sent: u32,
@@ -223,7 +223,7 @@ impl Core {
                 }
                 a.streaming = false;
             }
-            AVDTP_CLOSE => {
+            AVDTP_CLOSE | AVDTP_ABORT => {
                 a.windows_streaming = false;
                 a.streaming = false;
             }
@@ -327,18 +327,23 @@ impl Core {
             if let Some(a) = link.avdtp.as_mut() {
                 a.streaming = !done;
             }
-            self.continue_voice_after_suspend(link);
-            if done && !link.a2dp_held && link.avdtp.as_ref().is_some_and(|a| a.windows_streaming) {
-                // The voice link ended while our SUSPEND was on its way: Windows still plays.
-                self.send_own_avdtp(link, AVDTP_START, false);
-            }
-            self.end_a2dp_restart(link);
+            self.finish_suspend(link);
         } else if done && let Some(a) = link.avdtp.as_mut() {
             a.streaming = true;
         }
     }
 
-    /// A refused SUSPEND of a restart after the mic, or a refused START while Windows plays, would
+    /// The voice link may have ended while SUSPEND was in flight. Both its answer and timeout
+    /// must resume Windows playback then, unless a hold or a newer command already took over.
+    fn finish_suspend(&mut self, link: &mut Link) {
+        self.continue_voice_after_suspend(link);
+        if own_avdtp_wanted(link, AVDTP_START) && link.avdtp.as_ref().is_some_and(|a| a.own_label < 0) {
+            self.send_own_avdtp(link, AVDTP_START, false);
+        }
+        self.end_a2dp_restart(link);
+    }
+
+    /// A refused SUSPEND of a restart after the mic, or a failed START while Windows plays, would
     /// leave a bud (or both) silent: the command is sent again shortly, while it is still wanted.
     /// True when a retry is on its way.
     fn retry_own_avdtp(&mut self, link: &mut Link, signal: u8) -> bool {
@@ -410,7 +415,7 @@ impl Core {
         }
     }
 
-    /// `retry`: the same command again after a refusal (its retries are not reset).
+    /// `retry`: the same command again (its retries are not reset).
     fn send_own_avdtp(&mut self, link: &mut Link, signal: u8, retry: bool) {
         let Some(a) = link.avdtp.as_mut() else { return };
         a.own_sent += 1;
@@ -465,8 +470,9 @@ impl State {
         a.own_label = -1;
         if signal == AVDTP_SUSPEND {
             a.streaming = false;
-            core.continue_voice_after_suspend(link);
-            core.end_a2dp_restart(link);
+            core.finish_suspend(link);
+        } else if signal == AVDTP_START {
+            core.retry_own_avdtp(link, signal);
         }
     }
 
@@ -680,6 +686,32 @@ mod tests {
     }
 
     #[test]
+    fn suspend_timeout_after_voice_ended_resumes_only_when_windows_still_plays() {
+        for stop in [None, Some(0x09), Some(0x08), Some(0x0A)] {
+            let rig = Rig::new();
+            let ch = gateway_open(&rig);
+            service_level(&rig);
+            windows_opens_a2dp(&rig);
+            windows_starts(&rig);
+            rig.proxy.on_voice_message(&ch, &[msg::VOICE_CONTROL, 1]);
+            assert_eq!(rig.sent(), [(HANDLE, 0x0045, vec![0xC0, 0x09, 0x04])]);
+            rig.proxy.on_voice_message(&ch, &[msg::VOICE_CONTROL, 0]);
+            if let Some(signal) = stop {
+                assert!(!windows_avdtp(&rig, 0x0045, &[0x40, signal, 0x04]));
+            }
+            rig.advance(999);
+            assert!(rig.sent().is_empty());
+            rig.advance(1);
+            if stop.is_none() {
+                assert_eq!(rig.sent(), [(HANDLE, 0x0045, vec![0xD0, 0x07, 0x04])]);
+                rig.l2cap_in(0x0060, &[0xD2, 0x07]);
+            }
+            assert!(rig.sent().is_empty());
+            assert!(!windows_avdtp(&rig, 0x0046, &[0x80]));
+        }
+    }
+
+    #[test]
     fn channels_opened_by_the_airpods_are_noted() {
         let rig = Rig::new();
         let ch = gateway_open(&rig);
@@ -776,6 +808,39 @@ mod tests {
         rig.l2cap_in(0x0060, &[0xE3, 0x07, 0x04, 0x13]);
         rig.advance(2000);
         assert!(rig.sent().is_empty());
+    }
+
+    #[test]
+    fn missing_start_answers_use_the_same_bounded_retry_budget_as_rejections() {
+        let rig = Rig::new();
+        playing_mic_stopped(&rig);
+        // The mic restart's SUSPEND times out, releasing its hold with exactly one START.
+        rig.advance(1000);
+        assert_eq!(rig.sent(), [(HANDLE, 0x0045, vec![0xD0, 0x07, 0x04])]);
+        for label in [0xE0, 0xB0] {
+            rig.advance(1000);
+            rig.advance(299);
+            assert!(rig.sent().is_empty());
+            rig.advance(1);
+            assert_eq!(rig.sent(), [(HANDLE, 0x0045, vec![label, 0x07, 0x04])]);
+        }
+        rig.advance(1000);
+        rig.advance(300);
+        assert!(rig.sent().is_empty());
+    }
+
+    #[test]
+    fn windows_stopping_during_a_start_timeout_cancels_its_retry() {
+        for signal in [0x09, 0x08, 0x0A] {
+            let rig = Rig::new();
+            playing_mic_stopped(&rig);
+            rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+            assert_eq!(rig.sent(), [(HANDLE, 0x0045, vec![0xD0, 0x07, 0x04])]);
+            rig.advance(1000);
+            assert!(!windows_avdtp(&rig, 0x0045, &[0x40, signal, 0x04]));
+            rig.advance(300);
+            assert!(rig.sent().is_empty());
+        }
     }
 
     #[test]
