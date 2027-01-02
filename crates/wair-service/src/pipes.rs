@@ -246,9 +246,13 @@ impl ServerPipe {
 
     /// Writes one message; waits while the outbound buffer is full.
     pub fn write(&self, message: &[u8], stop: Option<&StopToken>) -> io::Result<()> {
+        self.write_within(message, stop, None)
+    }
+
+    fn write_within(&self, message: &[u8], stop: Option<&StopToken>, timeout: Option<Duration>) -> io::Result<()> {
         let len = u32::try_from(message.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: the message outlives the call (io waits for it).
-        match self.io(stop, None, |ov| unsafe { WriteFile(self.handle, message.as_ptr(), len, ptr::null_mut(), ov) })? {
+        match self.io(stop, timeout, |ov| unsafe { WriteFile(self.handle, message.as_ptr(), len, ptr::null_mut(), ov) })? {
             Io::Done(n) if n == message.len() => Ok(()),
             _ => Err(io::Error::from(io::ErrorKind::WriteZero)),
         }
@@ -559,10 +563,19 @@ impl<H: StatusHost> StatusPipeServer<H> {
 
     pub fn broadcast_update(&self) { self.broadcast_message(&self.update_message()); }
 
+    // Status writes share the client list lock to preserve snapshot ordering.
+    // Disconnect a stalled reader instead of blocking every future handshake.
+    fn send_status(pipe: &ServerPipe, message: &[u8]) {
+        if let Err(e) = pipe.write_within(message, None, Some(Duration::from_secs(2))) {
+            log::warn!("status pipe write failed: {e}");
+            pipe.cancel();
+        }
+    }
+
     /// Sends one encoded message to every app connected.
     pub fn broadcast_message(&self, m: &[u8]) {
         for c in lock(&self.clients).iter() {
-            try_send(c, m);
+            Self::send_status(c, m);
         }
     }
 
@@ -587,8 +600,8 @@ impl<H: StatusHost> StatusPipeServer<H> {
             let mut clients = lock(&self.clients);
             clients.push(Arc::clone(pipe));
             let (state, detail) = self.host.state();
-            try_send(pipe, &StatusMessage::State { state, detail }.encode());
-            try_send(pipe, &self.update_message());
+            Self::send_status(pipe, &StatusMessage::State { state, detail }.encode());
+            Self::send_status(pipe, &self.update_message());
         }
         let result = (|| {
             let mut buffer = [0u8; STATUS_BUFFER];
@@ -1061,6 +1074,28 @@ mod tests {
         fn app_started(&self) { lock(&self.calls).push("app started".into()); }
 
         fn set_hd_voice(&self, address: u64, on: bool) { lock(&self.calls).push(format!("hd {address:X} {on}")); }
+    }
+
+    #[test]
+    fn stalled_status_reader_is_disconnected() {
+        let name = unique("stalled");
+        let stop = StopToken::new();
+        let server = StatusPipeServer::new(Arc::new(FakeStatus::default()));
+        let t = server.run_on(&name, TEST_SDDL, &stop).unwrap();
+        let _reader = Client::open(&name);
+        eventually("client connected", || !lock(&server.clients).is_empty());
+        let writer = server.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            writer.broadcast_message(&vec![0; OUT_BUFFER as usize * 2]);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(6)).expect("stalled status write");
+        eventually("stalled client removed", || lock(&server.clients).is_empty());
+        let next = Client::open(&name);
+        assert!(matches!(StatusMessage::decode(&next.recv_ok()), Ok(StatusMessage::State { .. })));
+        stop.cancel();
+        t.join().unwrap();
     }
 
     #[test]
