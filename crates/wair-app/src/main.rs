@@ -315,14 +315,24 @@ const MODES: [(ListeningMode, &str); 4] = [
     (ListeningMode::NoiseCancellation, "nc.noiseCancellation"),
 ];
 
-fn available_modes(caps: Capabilities) -> Vec<(ListeningMode, &'static str)> {
+fn available_modes(caps: Capabilities, allow_off: Option<bool>) -> Vec<(ListeningMode, &'static str)> {
     MODES.iter().copied()
         .filter(|(m, _)| match m {
-            ListeningMode::Off => caps.has(Capabilities::ALLOW_OFF),
+            ListeningMode::Off => !caps.has(Capabilities::ALLOW_OFF) || allow_off != Some(false),
             ListeningMode::Adaptive => caps.has(Capabilities::ADAPTIVE),
             _ => true,
         })
         .collect()
+}
+
+#[test]
+fn off_is_available_without_a_separate_allow_off_switch() {
+    let pro = wair_core::models::from_model_number("A2084").unwrap().capabilities;
+    assert_eq!(available_modes(pro, None), [MODES[0], MODES[1], MODES[3]]);
+    let caps = Capabilities(Capabilities::LISTENING_MODE | Capabilities::ALLOW_OFF | Capabilities::ADAPTIVE);
+    for setting in [None, Some(true), Some(false)] {
+        assert_eq!(available_modes(caps, setting).contains(&MODES[0]), setting != Some(false));
+    }
 }
 
 /// `width`: the content's, so the modes span it like the groups below.
@@ -332,7 +342,7 @@ fn noise_control(s: &State, width: f32, p: &ui::Pal) -> Option<El> {
     if !live.caps.has(Capabilities::LISTENING_MODE) {
         return None;
     }
-    let modes = available_modes(live.caps);
+    let modes = available_modes(live.caps, live.allow_off);
     let seg = (w - 8.0) / modes.len() as f32;
     let at = modes.iter().position(|(m, _)| Some(*m) == live.listening_mode);
     let mut track = surface(el().key("modes").size(w, 68.0), 12.0, p);
