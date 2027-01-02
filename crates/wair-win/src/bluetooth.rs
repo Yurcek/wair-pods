@@ -116,6 +116,17 @@ fn connected_through(radio_path: &str, address: u64) -> bool {
 
 // ---- Hands-Free ----
 
+// Both representations of invalid argument can mean a raced state change.
+fn hands_free_result(result: u32, enabled: bool, current: Option<bool>) -> u32 {
+    if current == Some(enabled) && (!enabled || matches!(result, E_INVALIDARG | ERROR_INVALID_PARAMETER)) {
+        ERROR_SUCCESS
+    } else if result == E_INVALIDARG {
+        ERROR_INVALID_PARAMETER // transient, handled by the connection manager
+    } else {
+        result
+    }
+}
+
 /// Turns the paired device's Hands-Free service on or off. `changing` runs just before Windows is
 /// asked to change it (not when it already is in that state). Errors carry the Win32 code; 1168
 /// when the device is not paired on any radio.
@@ -129,11 +140,12 @@ pub fn set_hands_free(address: u64, enabled: bool, changing: &mut dyn FnMut()) -
     let result = unsafe { BluetoothSetServiceState(device.radio.0, &device.info, &HANDS_FREE, u32::from(enabled)) };
     // Windows may report the state already applied as E_INVALIDARG, or race the state query and
     // return ERROR_INVALID_PARAMETER; the requested state is confirmed before the latter counts as done.
-    if result == ERROR_SUCCESS || result == E_INVALIDARG {
+    if result == ERROR_SUCCESS {
         return Ok(());
     }
     let now = hands_free_enabled(&device);
-    if (result == ERROR_INVALID_PARAMETER || !enabled) && now.as_ref().ok() == Some(&enabled) {
+    let result = hands_free_result(result, enabled, now.ok());
+    if result == ERROR_SUCCESS {
         return Ok(());
     }
     log::warn!("hands-free {}: Windows answered {result:#X} (state query {now:?})", if enabled { "enable" } else { "disable" });
@@ -354,6 +366,16 @@ mod tests {
     use super::*;
 
     const ID: &str = r"BTHENUM\{74EC2172-0BAD-4D01-8F77-997B2BE0722A}_VID&0001004c_PID&2024\7&1A2B3C4D&0&40DA5C668CB3_C00000000";
+
+    #[test]
+    fn hands_free_failure_requires_confirmation_before_reporting_stereo() {
+        for code in [E_INVALIDARG, ERROR_INVALID_PARAMETER] {
+            assert_eq!(hands_free_result(code, false, Some(true)), ERROR_INVALID_PARAMETER);
+            assert_eq!(hands_free_result(code, false, None), ERROR_INVALID_PARAMETER);
+            assert_eq!(hands_free_result(code, false, Some(false)), ERROR_SUCCESS);
+            assert_eq!(hands_free_result(code, true, Some(false)), ERROR_INVALID_PARAMETER);
+        }
+    }
 
     #[test]
     fn reads_service_instance_ids() {
