@@ -1994,7 +1994,10 @@ mod tests {
         usbip::put_u32(&mut d, 4, 9);
         iso.extend_from_slice(&d);
         rig.host.write_all(&iso).unwrap();
-        wait_for("the IN pipe", || rig.radio.iso(0x83).is_some());
+        // open_iso publishes the pipe before the worker submits its first URB.
+        wait_for("the first IN submission", || {
+            rig.radio.iso(0x83).is_some_and(|(pipe, _)| !pipe.submitted.lock().unwrap().is_empty())
+        });
         let (pipe, done) = rig.radio.iso(0x83).unwrap();
         let urb = pipe.submitted.lock().unwrap()[0].clone();
         let data = vec![0x0B, 0x20, 6, 1, 2, 3, 4, 5, 6];
@@ -2002,6 +2005,9 @@ mod tests {
         let (cmd, seq, status, ret) = rig.ret();
         assert_eq!((cmd, seq, status), (usbip::RET_SUBMIT, 2, 0));
         assert_eq!(ret[..9], data);
+        wait_for("the first silence submission", || {
+            rig.radio.iso(0x03).is_some_and(|(pipe, _)| !pipe.submitted.lock().unwrap().is_empty())
+        });
         let (out, _) = rig.radio.iso(0x03).expect("silence pipe");
         let silence = out.submitted.lock().unwrap()[0].clone();
         assert!(silence.internal && !silence.is_in);
