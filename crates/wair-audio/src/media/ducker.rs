@@ -78,6 +78,8 @@ pub struct DuckerMachine {
     /// The attached pair's `duck_percent` host setting, as last fed.
     duck_percent: i32,
     pending: Request,
+    // A session boundary cannot be coalesced away by the new pair's first report.
+    release_endpoint: bool,
     /// `duck_percent` changed during an episode.
     reapply: bool,
     /// An app captures from the virtual mic.
@@ -101,6 +103,7 @@ impl DuckerMachine {
             address: None,
             duck_percent: wair_core::settings::DEFAULT_DUCK_PERCENT,
             pending: Request::None,
+            release_endpoint: false,
             reapply: false,
             capturing,
             percent: 0,
@@ -116,6 +119,10 @@ impl DuckerMachine {
     pub fn active(&self) -> bool { self.active }
 
     pub fn attached(&mut self, address: u64, settings: &HostSettings) {
+        if self.address.is_some_and(|old| old != address) {
+            self.release_endpoint = true;
+            self.pending = Request::None;
+        }
         self.address = Some(address);
         self.duck_percent = settings.duck_percent;
     }
@@ -123,8 +130,9 @@ impl DuckerMachine {
     pub fn detached(&mut self, address: u64) {
         if self.address == Some(address) {
             self.address = None;
+            self.release_endpoint = true;
+            self.pending = Request::None;
         }
-        self.post(Request::Restore);
     }
 
     /// The attached session changed.
@@ -193,6 +201,10 @@ impl DuckerMachine {
 
     /// Acts on the pending request and a pending reapply.
     pub fn run(&mut self, volume: &mut dyn EndpointVolume, now_ms: u64) {
+        if std::mem::take(&mut self.release_endpoint) {
+            self.restore(volume);
+            self.reapply = false;
+        }
         let request = std::mem::replace(&mut self.pending, Request::None);
         let reapply = std::mem::take(&mut self.reapply);
         match request {
@@ -661,6 +673,30 @@ mod tests {
         m.attached(A, &host(40));
         level(&mut m, &mut v, 1, 0);
         assert_eq!(v.opens, 2);
+    }
+
+    #[test]
+    fn switching_pairs_in_one_batch_reopens_the_volume_endpoint() {
+        let mut m = attached(40);
+        let mut v = FakeVolume::at(0.8);
+        level(&mut m, &mut v, 1, 0);
+        m.detached(A);
+        m.attached(A + 1, &host(60));
+        level(&mut m, &mut v, 1, 100);
+        assert_eq!(v.opens, 2);
+        assert!(close(v.sets[1], 0.8));
+        assert!(close(v.level, 0.48));
+    }
+
+    #[test]
+    fn stale_detach_does_not_restore_the_current_pair() {
+        let mut m = attached(40);
+        let mut v = FakeVolume::at(0.8);
+        level(&mut m, &mut v, 1, 0);
+        m.detached(A + 1);
+        m.run(&mut v, 100);
+        assert!(m.active());
+        assert!(close(v.level, 0.32));
     }
 
     #[test]
