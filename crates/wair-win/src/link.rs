@@ -118,7 +118,7 @@ impl BluetoothLink {
                                 inner.emit(LinkEvent::RadioArrived);
                             }
                             Work::RemoveRadio(n) => inner.remove_radio(n),
-                            Work::AddDevice(id) => inner.add_device(&id, true),
+                            Work::AddDevice(id) => inner.add_device(&id, true, query),
                             Work::RemoveDevice(id) => inner.remove_device(&id),
                         }
                     }
@@ -139,7 +139,7 @@ impl BluetoothLink {
             inner.add_radio(path);
         }
         for id in bluetooth::device_ids(AAP_SERVICE_PREFIX, true) {
-            inner.add_device(&id, false);
+            inner.add_device(&id, false, query);
         }
         log::info!("link start: {} notifications, {} pairs", notifies.len(), lock(&inner.state).devices.len());
         Self { inner, notifies, worker: Some(worker) }
@@ -378,32 +378,39 @@ impl Inner {
         }
     }
 
-    fn add_device(&self, instance_id: &str, raise_events: bool) {
+    fn add_device(&self, instance_id: &str, raise_events: bool, lookup: impl FnOnce(u64) -> (bool, String)) {
         let Some(address) = bluetooth::service_address(instance_id) else {
             log::warn!("AAP service device without an address");
             return;
         };
         let id = instance_id.to_ascii_uppercase();
-        let up;
         // Queried under the lock: an HCI event racing with startup waits and applies after the insert.
-        {
+        let (new_pair, up) = {
             let mut s = lock(&self.state);
             if s.disposed {
                 return;
             }
             if let Some(known) = s.devices.get_mut(&address) {
-                // Another radio's devnode of a listed pair, or the start after the enumeration.
+                // STARTED can follow an early ENUMERATED or belong to a second radio.
+                // Recover a missed link-up without overriding a newer HCI link-up.
                 known.instance_ids.insert(id);
-                return;
+                if known.up { return; }
+                let (up, name) = lookup(address);
+                if !up { return; }
+                if known.name.is_empty() { known.name = name; }
+                known.up = true;
+                log::info!("AAP service device {} now linked", mac(address));
+                (false, true)
+            } else {
+                let (up, name) = lookup(address);
+                let product_id = bluetooth::apple_product_id(instance_id);
+                s.devices.insert(address, Entry { instance_ids: HashSet::from([id]), name, product_id, up });
+                log::info!("AAP service device {} {}, link {}", if raise_events { "added" } else { "present" }, mac(address), if up { "up" } else { "down" });
+                (true, up)
             }
-            let (u, name) = query(address);
-            up = u;
-            let product_id = bluetooth::apple_product_id(instance_id);
-            s.devices.insert(address, Entry { instance_ids: HashSet::from([id]), name, product_id, up });
-            log::info!("AAP service device {} {}, link {}", if raise_events { "added" } else { "present" }, mac(address), if up { "up" } else { "down" });
-        }
+        };
         if raise_events {
-            self.emit(LinkEvent::DevicesChanged);
+            if new_pair { self.emit(LinkEvent::DevicesChanged); }
             if up {
                 self.emit(LinkEvent::Changed(address, true));
             }
@@ -433,6 +440,41 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAIR: u64 = 0x40DA_5C66_8CB3;
+    const FIRST: &str = r"7&1&0&40DA5C668CB3_C00000000";
+    const SECOND: &str = r"7&2&0&40DA5C668CB3_C00000000";
+
+    fn test_link() -> (Inner, mpsc::Receiver<LinkEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let listener = Box::new(move |event| tx.send(event).unwrap());
+        (Inner { state: Mutex::default(), listener, work: Mutex::default() }, rx)
+    }
+
+    #[test]
+    fn devnode_start_recovers_a_missed_link_up_once() {
+        let (link, events) = test_link();
+        link.add_device(FIRST, true, |_| (false, String::new()));
+        link.add_device(FIRST, true, |_| (false, String::new()));
+        link.add_device(FIRST, true, |_| (true, "Pods".into()));
+        link.add_device(FIRST, true, |_| panic!("an established link needs no recheck"));
+        let state = lock(&link.state);
+        assert!(state.devices[&PAIR].up);
+        assert_eq!(state.devices[&PAIR].name, "Pods");
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [LinkEvent::DevicesChanged, LinkEvent::Changed(PAIR, true)]);
+    }
+
+    #[test]
+    fn second_radio_at_startup_updates_the_pair_without_events() {
+        let (link, events) = test_link();
+        link.add_device(FIRST, false, |_| (false, "Pods".into()));
+        link.add_device(SECOND, false, |_| (true, String::new()));
+        link.remove_device(FIRST);
+        assert!(lock(&link.state).devices[&PAIR].up);
+        assert!(events.try_recv().is_err());
+        link.remove_device(SECOND);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [LinkEvent::DevicesChanged, LinkEvent::Changed(PAIR, false)]);
+    }
 
     /// Starts the link on this PC, lists the paired AirPods, and stops. Read-only.
     #[test]
