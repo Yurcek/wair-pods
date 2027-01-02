@@ -308,12 +308,13 @@ const MAX_DEPTH: usize = 3;
 
 fn apply_heart_rate(p: &[u8], state: &mut DeviceState) -> Change {
     let Some((bpm, confidence)) = parse_heart_rate(p) else { return Change::NONE };
+    if !state.accepts_heart_sample() {
+        return state.observe(Capabilities(Capabilities::HEART_RATE));
+    }
     state.heart_rate_bpm = Some(bpm);
     state.heart_rate_confidence = confidence;
     state.heart_rate_available = true;
-    if state.heart_rate != HeartRateStatus::Off {
-        state.heart_rate = HeartRateStatus::Streaming;
-    }
+    state.heart_rate = HeartRateStatus::Streaming;
     Change::HEART_RATE | state.observe(Capabilities(Capabilities::HEART_RATE))
 }
 

@@ -114,6 +114,8 @@ pub enum HeartRateStatus {
     Off,
     Starting,
     Streaming,
+    /// Both buds are out. Resume on the next wear report.
+    Paused,
     /// No sensor reading after every start attempt.
     NoReading,
     /// A start packet could not be written.
@@ -323,6 +325,19 @@ impl DeviceState {
     pub fn media_assist_media(&self) -> Option<bool> { self.media_assist_on(crate::aap::MEDIA_ASSIST_MEDIA_OFFSET) }
 
     /// Heart rate may be started: reported, or in the model's baseline.
+    /// Missing or transitional ear reports must not stop an active stream.
+    pub fn neither_worn(&self) -> bool {
+        use EarStatus::{OutOfEar, InCase, Disconnected};
+        let out = |ear| matches!(ear, Some(OutOfEar | InCase | Disconnected));
+        out(self.primary_ear) && out(self.secondary_ear)
+    }
+
+    /// Only a running acquisition may feed history or the overlay. A late packet
+    /// can arrive after a stop request or while the pair is out of the ears.
+    pub fn accepts_heart_sample(&self) -> bool {
+        matches!(self.heart_rate, HeartRateStatus::Starting | HeartRateStatus::Streaming) && !self.neither_worn()
+    }
+
     pub fn heart_rate_supported(&self) -> bool { self.capabilities.has(Capabilities::HEART_RATE) }
 
     /// Pod settings this session reported or wrote, the rest from `fallback`.

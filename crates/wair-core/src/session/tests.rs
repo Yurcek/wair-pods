@@ -359,6 +359,43 @@ fn hearing_assist_follows_its_modes() {
 }
 
 #[test]
+fn removal_during_heart_setup_cancels_power_on() {
+    let rig = Rig::start(Box::new(|p| {
+        if p == aap::HEART_RATE_CONNECT_SERVICE_0 { vec![data(&packet(6, &[1, 2]))] }
+        else { airpods()(p) }
+    }), FakeStore::with("A3063", |_| {}));
+    rig.attached();
+    assert_eq!(rig.session.set_heart_rate(true), Ok(true));
+    eventually("paused before measurement", || rig.session.state().heart_rate == HeartRateStatus::Paused);
+    assert!(!rig.pair.written().contains(&aap::HEART_RATE_POWER_ON.to_vec()));
+    assert_eq!(rig.session.set_heart_rate(false), Ok(true));
+}
+
+#[test]
+fn no_readings_stop_both_services_and_retry_once_per_delay() {
+    let rig = Rig::start(airpods(), FakeStore::with("A3063", |_| {}));
+    rig.attached();
+    let starts = || rig.pair.written().iter().filter(|p| **p == aap::HEART_RATE_POWER_ON).count();
+    let stops = || rig.pair.written().iter().filter(|p| p.len() == 29 && p[25..] == [0; 4]).count();
+    assert_eq!(rig.session.set_heart_rate(true), Ok(true));
+    eventually("first idle interval", || stops() == 2);
+    assert_eq!(starts(), HEART_RATE_ATTEMPTS);
+    rig.pair.send(data(&heart_rate_frame(71, 0x90, 1)));
+    thread::sleep(FAST.ms(HEART_RATE_BACKOFF_MS / 3));
+    assert_eq!(rig.session.state().heart_rate, HeartRateStatus::NoReading);
+    assert_eq!(rig.session.state().heart_rate_bpm, None);
+    eventually("second idle interval", || stops() == 4);
+    assert_eq!(starts(), HEART_RATE_ATTEMPTS + 1);
+    rig.pair.send(data(&packet(6, &[0, 1])));
+    eventually("wear retries", || starts() == HEART_RATE_ATTEMPTS + 2);
+    rig.pair.send(data(&heart_rate_frame(74, 0x90, 1)));
+    eventually("streaming", || rig.session.state().heart_rate_bpm == Some(74));
+    assert_eq!(rig.session.set_heart_rate(true), Ok(true));
+    assert_eq!(rig.session.state().heart_rate, HeartRateStatus::Streaming);
+    assert_eq!(rig.session.set_heart_rate(false), Ok(true));
+}
+
+#[test]
 fn heart_rate_without_a_reading_gives_up() {
     // Heart rate ran in the session this one replaces, which also had batteries.
     let mut previous = DeviceState::new(Capabilities(0), Capabilities(0), PodSettings::default());
@@ -376,6 +413,9 @@ fn heart_rate_without_a_reading_gives_up() {
     assert_eq!(rig.session.set_heart_rate(false), Ok(true));
     assert_eq!(rig.session.state().heart_rate, HeartRateStatus::Off);
     let w = rig.pair.written();
+    for service in [aap::HEART_RATE_SERVICE, aap::HEART_RATE_LEGACY_SERVICE] {
+        assert!(w.iter().any(|p| p.get(13).is_some_and(|&seq| *p == aap::heart_rate_stream(seq, service, 1_000_000))));
+    }
     let stops: Vec<_> = w.iter().rev().take(2).collect();
     assert!(stops.iter().all(|p| p.len() == 29 && p[25..] == [0, 0, 0, 0]));
     assert_eq!((stops[1][19], stops[0][19]), (aap::HEART_RATE_SERVICE, aap::HEART_RATE_LEGACY_SERVICE));
@@ -406,6 +446,36 @@ fn a_stream_that_goes_quiet_is_requested_again() {
     eventually("streaming again", || rig.session.state().heart_rate_bpm == Some(68));
     assert_eq!(rig.session.state().heart_rate, HeartRateStatus::Streaming);
     assert_eq!(rig.session.set_heart_rate(false), Ok(true));
+}
+
+#[test]
+fn heart_pauses_only_when_both_are_out_and_resumes_on_either_ear() {
+    let rig = Rig::start(airpods(), FakeStore::with("A3063", |_| {}));
+    rig.attached();
+    let starts = || rig.pair.written().iter().filter(|p| **p == aap::HEART_RATE_POWER_ON).count();
+    let wear = |l, r| rig.pair.send(data(&packet(6, &[l, r])));
+    rig.pair.send(data(&packet(8, &[1])));
+    wear(0, 1);
+    assert_eq!(rig.session.set_heart_rate(true), Ok(true));
+    eventually("first start", || starts() == 1);
+    rig.pair.send(data(&heart_rate_frame(70, 0x90, 1)));
+    eventually("left", || rig.session.state().heart_rate_bpm == Some(70));
+    wear(1, 2);
+    eventually("paused", || rig.session.state().heart_rate == HeartRateStatus::Paused);
+    rig.pair.send(data(&heart_rate_frame(71, 0x90, 1)));
+    std::thread::sleep(FAST.ms(HEART_RATE_FIRST_READING_MS * 2));
+    assert_eq!(starts(), 1);
+    assert_eq!(rig.session.state().heart_rate_bpm, None);
+    assert!(rig.pair.written().iter().rev().take(2).all(|p| p.len() == 29 && p[25..] == [0; 4]));
+    wear(1, 0);
+    eventually("resume", || starts() == 2);
+    rig.pair.send(data(&heart_rate_frame(72, 0x90, 1)));
+    eventually("right", || rig.session.state().heart_rate_bpm == Some(72));
+    wear(1, 1);
+    eventually("paused again", || rig.session.state().heart_rate == HeartRateStatus::Paused);
+    assert_eq!(rig.session.set_heart_rate(false), Ok(true));
+    wear(0, 0);
+    assert_eq!(rig.session.state().heart_rate, HeartRateStatus::Off);
 }
 
 /// Issue #34: the switch is remembered and heart rate starts again on the next attach.
