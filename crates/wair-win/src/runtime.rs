@@ -62,6 +62,9 @@ pub enum Connected {
 #[derive(Default)]
 struct ManualLid {
     open: Option<Instant>,
+    last_lid: Option<Instant>,
+    consumed: bool,
+    linked: bool,
     unsolicited: Option<Instant>,
 }
 
@@ -70,15 +73,32 @@ enum Signal { Link(bool), Lid(bool) }
 impl ManualLid {
     fn observe(&mut self, signal: Signal, now: Instant, requested: bool) -> bool {
         match signal {
-            Signal::Link(false) => self.unsolicited = None,
-            Signal::Link(true) if !requested => { self.unsolicited.get_or_insert(now); }
-            Signal::Link(true) => self.unsolicited = None,
-            Signal::Lid(true) => { self.open.get_or_insert(now); }
-            Signal::Lid(false) => self.open = None,
+            Signal::Link(false) => {
+                self.linked = false;
+                self.unsolicited = None;
+            }
+            Signal::Link(true) => {
+                // Only a down-to-up transition can be an unsolicited connection.
+                if !self.linked && !requested { self.unsolicited = Some(now); }
+                self.linked = true;
+            }
+            Signal::Lid(true) => {
+                // Closed cases can stop advertising before a close notification arrives.
+                // Rearm after absence, never on a duplicate advertisement.
+                if self.last_lid.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(45)) {
+                    self.open = None;
+                    self.consumed = false;
+                }
+                self.last_lid = Some(now);
+                self.open.get_or_insert(now);
+            }
+            Signal::Lid(false) => { self.open = None; self.consumed = false; }
         }
         if requested { self.unsolicited = None; }
         let recent = |t| now.saturating_duration_since(t) < Duration::from_secs(5);
-        if self.open.is_some_and(recent) && self.unsolicited.is_some_and(recent) {
+        if !self.consumed && self.open.is_some_and(recent) && self.unsolicited.is_some_and(recent) {
+            // Consume this lid opening. A quick Windows reconnect must not loop.
+            self.consumed = true;
             self.unsolicited = None;
             return true;
         }
@@ -558,6 +578,48 @@ mod tests {
             assert!(guard.observe(second, now + Duration::from_millis(300), false));
             assert!(!guard.observe(Signal::Lid(true), now + Duration::from_secs(1), false));
         }
+    }
+
+    #[test]
+    fn repeated_openings_without_close_adverts_are_rearmed() {
+        let mut guard = ManualLid::default();
+        let start = Instant::now();
+        for i in 0..1000 {
+            let now = start + Duration::from_secs(i * 60);
+            assert!(!guard.observe(Signal::Lid(true), now, false));
+            assert!(guard.observe(Signal::Link(true), now, false));
+            assert!(!guard.observe(Signal::Link(false), now, false));
+        }
+    }
+
+    #[test]
+    fn repeated_adverts_do_not_reset_an_existing_connection() {
+        let mut guard = ManualLid::default();
+        let now = Instant::now();
+        for i in 0..120 {
+            assert!(!guard.observe(Signal::Lid(true), now + Duration::from_secs(i), false));
+        }
+        assert!(!guard.observe(Signal::Link(true), now + Duration::from_secs(120), false));
+    }
+
+    #[test]
+    fn same_lid_cannot_drop_a_reconnected_link_twice() {
+        let now = Instant::now();
+        let mut guard = ManualLid::default();
+        assert!(!guard.observe(Signal::Lid(true), now, false));
+        assert!(guard.observe(Signal::Link(true), now, false));
+        for signal in [Signal::Link(false), Signal::Link(true), Signal::Lid(true)] {
+            assert!(!guard.observe(signal, now + Duration::from_secs(1), false));
+        }
+    }
+
+    #[test]
+    fn duplicate_link_up_after_manual_connect_is_not_an_auto_link() {
+        let now = Instant::now();
+        let mut guard = ManualLid::default();
+        assert!(!guard.observe(Signal::Lid(true), now, false));
+        assert!(!guard.observe(Signal::Link(true), now, true));
+        assert!(!guard.observe(Signal::Link(true), now + Duration::from_secs(1), false));
     }
 
     #[test]
