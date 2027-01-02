@@ -1023,16 +1023,24 @@ impl RadioLink {
         }
         if rt == 0x80
             && req == 0x06
-            && (value >> 8 == 1 || (value >> 8 == 2 && self.device.is_function()) || value == 0x0300 | u16::from(WinUsbDevice::SERIAL_INDEX))
+            && (value >> 8 == 1 || value == 0x0200 || value == 0x0300 | u16::from(WinUsbDevice::SERIAL_INDEX))
         {
-            // Device descriptor (with our serial index), a combined device's function configuration, our serial string.
-            let d = match value >> 8 {
+            // WinUSB already read configuration index 0 at open. Forwarding the 255-byte
+            // enumeration request can time out on Qualcomm NCM865 even after that read succeeded.
+            let mut d = match value >> 8 {
                 1 => self.device.device_descriptor().to_vec(),
                 2 => self.device.config_descriptor().to_vec(),
                 _ => usbip::string_descriptor(self.device.serial()),
             };
-            let part = d[..d.len().min(u.length as usize)].to_vec();
-            return Completion { status: 0, got: part.len() as u32, data: part, taken: false, ended: false };
+            d.truncate(u.length as usize);
+            if value == 0x0200 && d.len() >= 8 {
+                d[7] &= !0x20; // USB/IP cannot signal remote wakeup.
+            }
+            return Completion { status: 0, got: d.len() as u32, data: d, taken: false, ended: false };
+        }
+        if rt == 0x80 && req == 0x06 && value >> 8 == 2 && self.device.is_function() {
+            // A synthesized Bluetooth function exposes only configuration index 0.
+            return Completion::status(EPIPE);
         }
         let mut setup = u64::from_le_bytes(sp.try_into().expect("8-byte setup"));
         let mut buffer = if u.is_in { vec![0u8; u.length as usize] } else { u.data[8..].to_vec() };
@@ -1886,10 +1894,16 @@ mod tests {
         assert_eq!(rig.ret().3, rig.radio.device_descriptor());
         rig.submit(2, 1, 0, 255, setup(0x80, 6, 0x03E0, 0x0409, 255), &[]);
         assert_eq!(rig.ret().3, usbip::string_descriptor("WPODS0123456789ABCDEF"));
-        // The configuration from the device, without remote wakeup.
-        rig.radio.answers.lock().unwrap().insert((0x80, 6), Ok(vec![9, 2, 9, 0, 1, 1, 0, 0xA0, 50]));
+        // Even if a forwarded control transfer would time out, both reads use the same cache.
+        rig.radio.answers.lock().unwrap().insert((0x80, 6), Err(121));
+        let mut expected = config();
+        expected[7] = 0xC0;
         rig.submit(3, 1, 0, 9, setup(0x80, 6, 0x0200, 0, 9), &[]);
-        assert_eq!(rig.ret().3, [9, 2, 9, 0, 1, 1, 0, 0x80, 50]);
+        assert_eq!(rig.ret().3, expected[..9]);
+        rig.submit(8, 1, 0, 255, setup(0x80, 6, 0x0200, 0, 255), &[]);
+        assert_eq!(rig.ret().3, expected);
+        assert_eq!(rig.radio.config_descriptor()[7], 0xE0);
+        assert!(rig.radio.controls.lock().unwrap().is_empty());
         // No strings at all: our language list.
         rig.radio.answers.lock().unwrap().insert((0x80, 6), Err(31));
         rig.submit(4, 1, 0, 255, setup(0x80, 6, 0x0300, 0, 255), &[]);
@@ -1906,7 +1920,7 @@ mod tests {
         let last = rig.radio.controls.lock().unwrap().last().unwrap().0.to_le_bytes();
         assert_eq!(last, [0xC0, 0x63, 0x34, 0x12, 0x70, 0x00, 4, 0]);
         // Of the requests, only those without emulation reached the device.
-        assert_eq!(rig.radio.controls.lock().unwrap().len(), 4);
+        assert_eq!(rig.radio.controls.lock().unwrap().len(), 3);
         rig.end();
     }
 
