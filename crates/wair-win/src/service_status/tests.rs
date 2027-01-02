@@ -108,3 +108,11 @@ fn announces_once_replays_hd_voice_and_reconnects() {
     drop(server);
     assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err(), "no change after stop");
 }
+
+#[test]
+fn restart_expires_with_boot_even_when_service_did_not_start() {
+    assert!(restart_required(true, true, || true));
+    assert!(!restart_required(true, true, || false));
+    assert!(!restart_required(false, true, || true));
+    assert!(restart_required(true, false, || panic!("legacy install has no marker")));
+}

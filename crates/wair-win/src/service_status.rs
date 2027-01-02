@@ -330,7 +330,28 @@ fn flag(name: PCWSTR) -> bool {
 pub fn guard_tripped() -> bool { flag(w!("GuardTripped")) }
 
 /// Setup installed usbip-win2, so the service starts only after the next Windows restart.
-pub fn waits_for_restart() -> bool { flag(w!("WaitsForRestart")) }
+pub fn waits_for_restart() -> bool {
+    restart_required(flag(w!("WaitsForRestart")), flag(w!("RestartScoped")), restart_marker_present)
+}
+
+fn restart_required(pending: bool, scoped: bool, marker: impl FnOnce() -> bool) -> bool {
+    pending && (!scoped || marker())
+}
+
+fn restart_marker_present() -> bool {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    let mut key = HKEY::default();
+    // SAFETY: key receives the handle and is closed once on success.
+    let result = unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\WPods\Service\RestartThisBoot"), None, KEY_READ, &mut key)
+    };
+    if result == ERROR_SUCCESS {
+        // SAFETY: RegOpenKeyExW succeeded above.
+        unsafe { let _ = RegCloseKey(key); }
+    }
+    result != ERROR_FILE_NOT_FOUND
+}
 
 #[cfg(test)]
 mod tests;

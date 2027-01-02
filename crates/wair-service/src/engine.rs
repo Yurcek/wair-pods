@@ -117,7 +117,18 @@ impl Platform for SystemPlatform {
 
     fn read_string(&self, sub: &str, name: &str) -> Option<String> { open_state(sub)?.string(name) }
 
-    fn write_dword(&self, sub: &str, name: &str, value: u32) -> io::Result<()> { Key::create(&state_key(sub))?.set_dword(name, value) }
+    fn write_dword(&self, sub: &str, name: &str, value: u32) -> io::Result<()> {
+        let key = Key::create(&state_key(sub))?;
+        if sub.is_empty() && name == WAITS_FOR_RESTART && value == 1 {
+            // A failed service startup must not request another restart on every boot.
+            // Keep the old flag for older clients and fall back to it if creation fails.
+            key.set_dword("RestartScoped", 0)?;
+            if Key::create_volatile(&state_key("RestartThisBoot")).is_ok() {
+                key.set_dword("RestartScoped", 1)?;
+            }
+        }
+        key.set_dword(name, value)
+    }
 
     fn write_qword(&self, sub: &str, name: &str, value: u64) -> io::Result<()> { Key::create(&state_key(sub))?.set_qword(name, value) }
 

@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
-    REG_MULTI_SZ, REG_NONE, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, RegCloseKey,
+    REG_MULTI_SZ, REG_NONE, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
@@ -91,6 +91,14 @@ impl Key {
 
     /// Opens `HKLM\path` for reading and writing, creating it (and its parents) when missing.
     pub(crate) fn create(path: &str) -> io::Result<Key> {
+        Self::create_with_options(path, REG_OPTION_NON_VOLATILE)
+    }
+
+    pub(crate) fn create_volatile(path: &str) -> io::Result<Key> {
+        Self::create_with_options(path, REG_OPTION_VOLATILE)
+    }
+
+    fn create_with_options(path: &str, options: u32) -> io::Result<Key> {
         let name = wide(path);
         let mut key: HKEY = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated; the optional class, security and disposition are null.
@@ -100,7 +108,7 @@ impl Key {
                 name.as_ptr(),
                 0,
                 ptr::null(),
-                REG_OPTION_NON_VOLATILE,
+                options,
                 KEY_READ | KEY_WRITE,
                 ptr::null(),
                 &mut key,
