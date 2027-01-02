@@ -44,7 +44,7 @@ pub trait MicOutput: Send + Sync {
     /// model without the stereo mic). `reported`: the name came from the AirPods; a Windows name is
     /// only used for a pair the service has no name for yet. Resent on every reopen.
     fn set_device(&self, address: u64, name: &str, reported: bool, hd_voice: bool);
-    /// No virtual mic: the attached pair has neither the stereo mic stream nor HD voice.
+    /// Unplug the virtual mic when detached or when neither microphone mode is available.
     fn clear_device(&self) { self.set_device(0, "", false, false) }
     /// Writes mono 48 kHz s16 PCM (at most 32768 samples) as one message, its first sample at
     /// `position` on the AirPods' clock (48 kHz samples). Dropped while the pipe is closed.
@@ -420,6 +420,25 @@ mod tests {
         assert_eq!(h.states.recv_timeout(WAIT).unwrap(), CaptureState::Capturing);
         assert_eq!(pipe.written().len(), 1, "the device is resent on reopen");
         assert_eq!(lock(&h.mic.shared.lock).failures, 0, "a capture state resets the backoff");
+    }
+
+    #[test]
+    fn a_cleared_device_stays_unplugged_when_the_pipe_reopens() {
+        let h = harness(vec![true, true]);
+        h.mic.set_device(1, "Pods", true, false);
+        h.mic.open();
+        let first = h.pipes.recv_timeout(WAIT).unwrap();
+        first.send(Ok(mic::Capture(true).encode().to_vec()));
+        assert_eq!(h.states.recv_timeout(WAIT).unwrap(), CaptureState::Capturing);
+        h.mic.clear_device();
+        let unplug = ToService::Device { address: 0, flags: 0, name: "" }.encode();
+        assert_eq!(first.written().last(), Some(&unplug));
+        first.send(Ok(Vec::new()));
+        assert_eq!(h.states.recv_timeout(WAIT).unwrap(), CaptureState::Unavailable);
+        let second = h.pipes.recv_timeout(WAIT).unwrap();
+        second.send(Ok(mic::Capture(false).encode().to_vec()));
+        assert_eq!(h.states.recv_timeout(WAIT).unwrap(), CaptureState::Idle);
+        assert_eq!(second.written(), [unplug]);
     }
 
     #[test]

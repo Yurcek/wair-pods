@@ -297,6 +297,8 @@ fn harness_with(tweak: impl FnOnce(&mut Deps), config: MicConfig) -> H {
         true,
     );
     assert!(out.opened.load(Ordering::SeqCst));
+    assert_eq!(out.devices(), [Out::Device(0, String::new(), false, false)], "clear the previous process's mic");
+    lock(&out.log).clear();
     H { p, host, out, clock, jitter }
 }
 
@@ -832,6 +834,22 @@ fn a_stage_swaps_in_at_a_frame_boundary() {
 }
 
 #[test]
+fn stale_detach_keeps_the_current_microphone_stage_and_buffered_audio() {
+    let h = harness_with(|_| {}, config("half", None));
+    let s = FakeSession::new(STEREO);
+    h.attach(&s, &settings());
+    h.host.wait_stage("half", StageLoad::Ready);
+    h.capture(CaptureState::Capturing);
+    h.audio(&[(0, &[10])]);
+    assert!(h.out.pcm().is_empty(), "the stage holds the first partial frame");
+    let devices = h.out.devices();
+    h.p.detached(PAIR + 1);
+    assert_eq!(h.out.devices(), devices);
+    h.audio(&[(180, &[10])]);
+    assert_eq!(h.out.pcm(), [(vec![pcm16(10, 0.5 * MAKE_UP_GAIN); FRAME], 0)]);
+}
+
+#[test]
 fn a_stage_that_fails_to_load_keeps_the_previous_one() {
     let h = harness_with(|_| {}, config("half", None));
     let s = FakeSession::new(STEREO);
@@ -864,6 +882,38 @@ fn a_stage_that_panics_while_running_is_dropped_and_can_be_requested_again() {
     assert_eq!(h.inner().lock().model.requested, None);
     h.p.mic_config_changed(&config("boom", None));
     assert_eq!(h.host.events().iter().filter(|e| matches!(e, Ev::Stage(_, _, Some(i), StageLoad::Loading, _) if i == "boom")).count(), 2);
+}
+
+#[test]
+fn disconnect_unplugs_the_virtual_input_and_reconnect_publishes_it_again() {
+    for (model, config) in [(STEREO, settings()), (NO_STEREO, hd())] {
+        let h = harness();
+        let s = FakeSession::new(model);
+        h.attach(&s, &config);
+        h.capture(CaptureState::Capturing);
+        h.p.detached(PAIR);
+        h.advance(60_000);
+        assert_eq!(h.out.devices().last(), Some(&Out::Device(0, String::new(), false, false)));
+        assert_eq!(h.status(), MicStatus::NotActive);
+        h.capture(CaptureState::Idle);
+        h.attach(&s, &config);
+        assert_eq!(h.out.devices().last(), Some(&Out::Device(PAIR, "Test Pods".into(), true, config.hd_voice)));
+    }
+}
+
+#[test]
+fn disconnect_cancels_pending_name_and_exit_unplugs_the_device() {
+    let h = harness();
+    let s = FakeSession::new(STEREO);
+    *lock(&s.name) = None;
+    h.attach(&s, &settings());
+    h.p.detached(PAIR);
+    h.advance(MIC_NAME_WAIT_MS + 1);
+    assert_eq!(h.out.devices(), [Out::Device(0, String::new(), false, false)]);
+    h.attach(&s, &settings());
+    h.advance(MIC_NAME_WAIT_MS);
+    drop(h.p);
+    assert_eq!(h.out.devices().last(), Some(&Out::Device(0, String::new(), false, false)));
 }
 
 #[test]
