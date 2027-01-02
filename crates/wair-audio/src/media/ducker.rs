@@ -6,7 +6,7 @@
 //! 2 starts an episode and sets start x `duck_percent` / 100 (the pair's "Lower media to" host
 //! setting); levels 3..7 step back up toward the start volume ([`RECOVERY`]); 8/9 restore the
 //! start volume. The AirPods often stop at an intermediate level and rarely send 8/9, so no new
-//! level for 2 s after a 3..7 step also restores; 1/2 cancel that wait. `duck_percent` is read on
+//! level for 2 s after a 3..7 step also restores; 1/2 renew a longer safety timeout in case all recovery reports are lost. `duck_percent` is read on
 //! every change, so moving its slider during an episode re-sets the current level at once. Every
 //! change after the first, and the restore, happen only while the volume is still the one set
 //! here; a volume the user changed ends the episode and is kept. No episode starts while an app
@@ -27,6 +27,7 @@ const LOWEST_LEVEL: u8 = 2;
 const LAST_STEP_LEVEL: u8 = 7;
 /// No level for this long after a 3..7 step restores.
 pub const QUIET_MS: u64 = 2000;
+const STALE_SPEECH_MS: u64 = 15_000;
 /// The endpoint stores volume in dB steps, so a scalar read back can differ slightly from the one set.
 const SAME_VOLUME_TOLERANCE: f32 = 0.005;
 
@@ -55,7 +56,7 @@ enum Request {
     /// A level 1..7.
     Level(u8),
     Restore,
-    /// No level for [`QUIET_MS`] after a 3..7 step.
+    /// The current level timed out.
     Quiet,
 }
 
@@ -132,6 +133,10 @@ impl DuckerMachine {
         if self.address.is_none() {
             return;
         }
+        if report.awareness == Some(false) {
+            self.post(Request::Restore);
+            return;
+        }
         if change.contains(Change::CONVERSATION_LEVEL) {
             log::info!("ducker: conversation level {:?}", report.level);
             self.post(match report.level {
@@ -139,10 +144,6 @@ impl DuckerMachine {
                 Some(8 | 9) => Request::Restore,
                 _ => Request::None,
             });
-        }
-        if change.contains(Change::SETTINGS) && self.active && report.awareness == Some(false) {
-            log::info!("ducker: conversation awareness turned off");
-            self.post(Request::Restore);
         }
     }
 
@@ -200,9 +201,8 @@ impl DuckerMachine {
             // Reads the current percent, so it covers a reapply.
             Request::Level(level) => self.apply(level, volume, now_ms),
             Request::None | Request::Quiet => {
-                // A 1/2 applied after the timer fired cancels the quiet restore.
-                if request == Request::Quiet && self.active && self.level > LOWEST_LEVEL {
-                    log::info!("ducker: no level for {QUIET_MS} ms after level {}", self.level);
+                if request == Request::Quiet && self.active {
+                    log::info!("ducker: timeout after level {}", self.level);
                     self.restore(volume);
                 }
                 if reapply {
@@ -226,7 +226,7 @@ impl DuckerMachine {
     }
 
     /// Level 1/2 starts an episode (saves the start volume, keeps the endpoint until the restore);
-    /// 3..7 only step a running episode and arm the quiet wait, 1/2 disarm it. Nothing starts
+    /// 3..7 only step a running episode and arm the quiet wait, 1/2 arm the longer speech timeout. Nothing starts
     /// while an app captures from the mic.
     fn apply(&mut self, level: u8, volume: &mut dyn EndpointVolume, now_ms: u64) {
         // Detached: a restore is pending.
@@ -260,7 +260,7 @@ impl DuckerMachine {
             return;
         }
         self.level = level;
-        self.quiet_end = (level > LOWEST_LEVEL).then_some(now_ms + QUIET_MS);
+        self.quiet_end = Some(now_ms + if level > LOWEST_LEVEL { QUIET_MS } else { STALE_SPEECH_MS });
         self.set_level_volume(volume, &format!("level {level}"));
     }
 
@@ -508,7 +508,7 @@ mod tests {
         level(&mut m, &mut v, 1, 0);
         assert!(m.active());
         assert!(close(v.level, 0.2));
-        assert_eq!(m.deadline(), None);
+        assert_eq!(m.deadline(), Some(STALE_SPEECH_MS));
         level(&mut m, &mut v, 8, 100);
         assert!(!m.active());
         assert!(close(v.level, 0.5));
@@ -545,6 +545,33 @@ mod tests {
     }
 
     #[test]
+    fn lost_end_report_restores_unless_user_adjusted_volume() {
+        for manual in [false, true] {
+            let mut m = attached(40);
+            let mut v = FakeVolume::at(0.8);
+            level(&mut m, &mut v, 1, 0);
+            level(&mut m, &mut v, 2, 1000);
+            m.tick(STALE_SPEECH_MS);
+            m.run(&mut v, STALE_SPEECH_MS);
+            assert!(m.active());
+            if manual { v.level = 0.5; }
+            m.tick(1000 + STALE_SPEECH_MS);
+            m.run(&mut v, 1000 + STALE_SPEECH_MS);
+            assert!(!m.active());
+            assert!(close(v.level, if manual { 0.5 } else { 0.8 }));
+        }
+    }
+
+    #[test]
+    fn disabled_awareness_ignores_stale_speech() {
+        let mut m = attached(40);
+        let mut v = FakeVolume::at(0.8);
+        m.changed(Change::CONVERSATION_LEVEL, ConversationReport { level: Some(1), awareness: Some(false) });
+        m.run(&mut v, 0);
+        assert!(v.sets.is_empty());
+    }
+
+    #[test]
     fn two_quiet_seconds_after_a_step_restore() {
         let mut m = attached(50);
         let mut v = FakeVolume::at(0.6);
@@ -567,7 +594,7 @@ mod tests {
         level(&mut m, &mut v, 1, 0);
         level(&mut m, &mut v, 5, 100);
         level(&mut m, &mut v, 2, 500);
-        assert_eq!(m.deadline(), None);
+        assert_eq!(m.deadline(), Some(500 + STALE_SPEECH_MS));
         m.tick(10_000);
         m.run(&mut v, 10_000);
         assert!(m.active());
