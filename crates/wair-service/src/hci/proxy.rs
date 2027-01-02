@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use wair_ipc::{aap as msg, error};
 
-use super::avdtp::{AvdtpState, is_own_avdtp_answer, stream_event};
+use super::avdtp::{AvdtpState, MicStop, is_own_avdtp_answer, stream_event};
 use super::voice::{VoiceLink, VoiceLinkInfo};
 use crate::hfp_ag::HandsFreeAg;
 use crate::rfcomm;
@@ -207,6 +207,7 @@ pub(crate) enum Timer {
     CutDeclineShort { handle: u16, link_id: u64, decline_id: u64, delay_ms: u64 },
     OwnAvdtpTimeout { handle: u16, link_id: u64, avdtp_id: u64, signal: u8, sent: u32 },
     OwnAvdtpRetry { handle: u16, link_id: u64, avdtp_id: u64, signal: u8, sent: u32 },
+    MicStop { handle: u16, link_id: u64, stop_id: u64 },
     RecheckGateway { address: u64 },
     VoiceTimeout { handle: u16, link_id: u64, voice_id: u64, generation: u32, why: &'static str },
 }
@@ -268,6 +269,8 @@ pub(crate) struct Link {
     pub(crate) a2dp_held: bool,
     /// The hold only restarts the stream after the AirPods' mic stopped: released once SUSPEND is done.
     pub(crate) a2dp_restart: bool,
+    /// The app's mic STOP is being carried out with Windows' A2DP stream suspended around it.
+    pub(crate) mic_stop: Option<MicStop>,
     pub(crate) dropping_pdu: bool,
     pub(crate) next_id: u8,
     pub(crate) ids: HashMap<u8, Request>,
@@ -308,6 +311,7 @@ impl Link {
             avdtp_incoming: HashSet::new(),
             a2dp_held: false,
             a2dp_restart: false,
+            mic_stop: None,
             dropping_pdu: false,
             next_id: 0xC0,
             ids: HashMap::new(),
@@ -774,6 +778,11 @@ impl HciProxy {
             }
             link.mic_streaming = start;
             link.mic_changed_at = core.now();
+            if start {
+                core.cancel_mic_stop(link);
+            } else if core.stop_mic_with_the_stream_suspended(link) {
+                return true;
+            }
         }
         core.send_l2cap(link.handle, ch.remote_cid(), packet);
         true
@@ -827,6 +836,7 @@ impl HciProxy {
         if !link.has_aap(ch) {
             return;
         }
+        core.flush_mic_stop(link);
         if ch.remote_cid() != 0 {
             core.signal(link, None, 0x06, &cids(ch.remote_cid(), ch.local_cid), 0);
         }
@@ -1216,6 +1226,7 @@ impl State {
             }
             Timer::OwnAvdtpTimeout { handle, link_id, avdtp_id, signal, sent } => self.own_avdtp_timeout(handle, link_id, avdtp_id, signal, sent),
             Timer::OwnAvdtpRetry { handle, link_id, avdtp_id, signal, sent } => self.own_avdtp_retry(handle, link_id, avdtp_id, signal, sent),
+            Timer::MicStop { handle, link_id, stop_id } => self.mic_stop_due(handle, link_id, stop_id),
             Timer::RecheckGateway { address } => self.check_gateway(address),
             Timer::VoiceTimeout { handle, link_id, voice_id, generation, why } => self.voice_timeout(handle, link_id, voice_id, generation, why),
         }
@@ -1448,8 +1459,8 @@ impl Core {
                 if mic != link.mic_reported {
                     link.mic_reported = mic;
                     if !mic {
+                        self.mic_reported_off(link);
                         link.mic_changed_at = self.now();
-                        self.restart_a2dp_after_mic(link);
                     }
                 }
             }

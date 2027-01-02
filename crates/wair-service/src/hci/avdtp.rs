@@ -3,13 +3,13 @@
 //! voice link is up, Windows' A2DP stream to the pair is held: suspended at the AirPods with our
 //! own AVDTP SUSPEND, Windows' media packets dropped (their buffers reported completed), and
 //! Windows' own START and SUSPEND answered here; afterwards the stream is started again if Windows
-//! still plays. The same hold restarts the stream after the AirPods' mic stops.
+//! still plays. The same hold keeps the stream suspended while the AirPods' mic is switched off.
 
 // The engine (ported later) calls this API.
 
 use std::collections::HashMap;
 
-use super::proxy::{Core, HciProxy, Link, State, Timer, for_each_packet, u16_at};
+use super::proxy::{Core, HciProxy, Link, STOP_MICROPHONE, State, Timer, for_each_packet, u16_at};
 
 pub(crate) const AVDTP_PSM: u16 = 0x0019;
 pub(crate) const AVDTP_OPEN: u8 = 0x06;
@@ -24,6 +24,29 @@ const AVDTP_BAD_STATE: u8 = 0x31;
 /// How often a command of ours the AirPods refuse is sent again, and how long after the refusal.
 const OWN_AVDTP_RETRIES: u8 = 2;
 const OWN_AVDTP_RETRY_MS: u64 = 300;
+/// The longest a mic STOP waits for the stream to be suspended, and the stream then for the AirPods
+/// to report their mic off.
+const MIC_STOP_STEP_MS: u64 = 1500;
+/// From the AirPods' report that their mic is off to the stream's START.
+const MIC_STOP_SETTLE_MS: u64 = 300;
+
+/// A mic STOP with the stream suspended around it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MicStop {
+    /// Tells this step from every other, so a timer only acts for the step it was started for.
+    id: u64,
+    step: MicStopStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MicStopStep {
+    /// Our SUSPEND is on its way; the STOP is not sent yet.
+    Suspending,
+    /// The STOP is sent; the AirPods have not reported their mic off yet.
+    Stopping,
+    /// The mic is off; the stream starts again shortly.
+    Settling,
+}
 
 /// Windows' view and the AirPods' real state of the A2DP stream on one link.
 #[derive(Debug)]
@@ -163,6 +186,14 @@ fn own_avdtp_wanted(link: &Link, signal: u8) -> bool {
                 !link.a2dp_held && a.windows_streaming && !a.streaming
             }
     })
+}
+
+/// Windows plays and the AirPods' stream is free to be suspended and started again.
+fn restart_possible(link: &Link) -> bool {
+    !link.a2dp_held
+        && !link.call_audio
+        && link.voice.is_none()
+        && link.avdtp.as_ref().is_some_and(|a| a.streaming && a.windows_streaming && a.seid > 0 && a.own_label < 0)
 }
 
 impl Core {
@@ -362,12 +393,8 @@ impl Core {
     /// After their mic stream stops, AirPods can leave one bud silent until the A2DP stream starts
     /// again: it is suspended and started again here while Windows plays (not for a call or voice
     /// link, which hold the stream themselves).
-    pub(crate) fn restart_a2dp_after_mic(&mut self, link: &mut Link) {
-        if link.a2dp_held
-            || link.call_audio
-            || link.voice.is_some()
-            || !link.avdtp.as_ref().is_some_and(|a| a.streaming && a.windows_streaming && a.seid > 0 && a.own_label < 0)
-        {
+    fn restart_a2dp_after_mic(&mut self, link: &mut Link) {
+        if !restart_possible(link) {
             return;
         }
         log::info!(target: "a2dp", "{:012X}: the mic stopped: restarting the stream", link.address);
@@ -381,9 +408,80 @@ impl Core {
         if !link.a2dp_restart {
             return;
         }
+        if link.mic_stop.is_some_and(|m| m.step == MicStopStep::Suspending) {
+            self.send_held_mic_stop(link);
+            return;
+        }
+        link.mic_stop = None;
         link.a2dp_restart = false;
         if link.voice.is_none() {
             self.release_a2dp(link);
+        }
+    }
+
+    /// The app stops the mic. AirPods can leave one bud silent when their mic goes off while they
+    /// play, and a restart of the stream afterwards does not always bring it back. So while Windows
+    /// plays, the stream is suspended first, then the mic stopped, then the stream started again.
+    /// True when the STOP is sent from here, after the SUSPEND.
+    pub(crate) fn stop_mic_with_the_stream_suspended(&mut self, link: &mut Link) -> bool {
+        if let Some(m) = link.mic_stop {
+            return m.step == MicStopStep::Suspending;
+        }
+        if !link.mic_reported || !restart_possible(link) {
+            return false;
+        }
+        log::info!(target: "a2dp", "{:012X}: mic STOP: suspending the stream first", link.address);
+        link.a2dp_restart = true;
+        self.mic_stop_step(link, MicStopStep::Suspending, MIC_STOP_STEP_MS);
+        self.hold_a2dp(link);
+        true
+    }
+
+    fn mic_stop_step(&mut self, link: &mut Link, step: MicStopStep, limit_ms: u64) {
+        let id = self.serial();
+        link.mic_stop = Some(MicStop { id, step });
+        self.schedule(limit_ms, Timer::MicStop { handle: link.handle, link_id: link.id, stop_id: id });
+    }
+
+    /// The stream is suspended (or would not be): the STOP goes out.
+    fn send_held_mic_stop(&mut self, link: &mut Link) {
+        if let Some(ch) = link.aap.clone().filter(|c| c.is_open()) {
+            self.send_l2cap(link.handle, ch.remote_cid(), &STOP_MICROPHONE);
+            link.mic_changed_at = self.now();
+        }
+        if link.mic_reported {
+            self.mic_stop_step(link, MicStopStep::Stopping, MIC_STOP_STEP_MS);
+        } else {
+            self.mic_stop_step(link, MicStopStep::Settling, MIC_STOP_SETTLE_MS);
+        }
+    }
+
+    /// The app closes its channel: a STOP not sent yet goes out before it.
+    pub(crate) fn flush_mic_stop(&mut self, link: &mut Link) {
+        if link.mic_stop.is_some_and(|m| m.step == MicStopStep::Suspending) {
+            self.send_held_mic_stop(link);
+        }
+    }
+
+    /// The app starts the mic again: a STOP not sent yet is dropped, and the stream goes on.
+    pub(crate) fn cancel_mic_stop(&mut self, link: &mut Link) {
+        let Some(m) = link.mic_stop.take() else { return };
+        if m.step != MicStopStep::Suspending {
+            self.end_a2dp_restart(link);
+        }
+    }
+
+    /// The AirPods report their mic off. When that was not after our own order (they stopped it
+    /// themselves), the stream still plays and is started again.
+    pub(crate) fn mic_reported_off(&mut self, link: &mut Link) {
+        match link.mic_stop.map(|m| m.step) {
+            Some(MicStopStep::Stopping) => {
+                let after = self.now().saturating_sub(link.mic_changed_at);
+                log::info!(target: "a2dp", "{:012X}: the mic went off {after} ms after its STOP, the stream suspended", link.address);
+                self.mic_stop_step(link, MicStopStep::Settling, MIC_STOP_SETTLE_MS);
+            }
+            Some(_) => {}
+            None => self.restart_a2dp_after_mic(link),
         }
     }
 
@@ -470,6 +568,22 @@ impl State {
         }
     }
 
+    /// A step of a mic STOP took its time: the next one.
+    pub(crate) fn mic_stop_due(&mut self, handle: u16, link_id: u64, stop_id: u64) {
+        let State { links, core } = self;
+        let Some(link) = links.get_mut(&handle).filter(|l| l.id == link_id) else { return };
+        let Some(stop) = link.mic_stop.filter(|m| m.id == stop_id) else { return };
+        match stop.step {
+            MicStopStep::Suspending => core.send_held_mic_stop(link),
+            step => {
+                if step == MicStopStep::Stopping {
+                    log::warn!(target: "a2dp", "{:012X}: the AirPods did not report their mic off after its STOP", link.address);
+                }
+                core.end_a2dp_restart(link);
+            }
+        }
+    }
+
     /// A refused command's retry: sent again while still wanted; a SUSPEND no longer wanted ends
     /// the restart it was for.
     pub(crate) fn own_avdtp_retry(&mut self, handle: u16, link_id: u64, avdtp_id: u64, signal: u8, sent: u32) {
@@ -490,7 +604,8 @@ impl State {
 mod tests {
     use super::super::proxy::testing::*;
     use super::super::voice::testing::*;
-    use super::super::proxy::AapChannel;
+    use super::super::proxy::{AapChannel, STOP_MICROPHONE};
+    use super::{MIC_STOP_SETTLE_MS, MIC_STOP_STEP_MS};
     use crate::rfcomm;
     use std::sync::Arc;
     use wair_ipc::aap as msg;
@@ -717,6 +832,142 @@ mod tests {
         rig.l2cap_in(0x0060, &[0xD2, 0x07]);
         assert!(rig.windows_acl().is_empty());
         assert!(!windows_avdtp(&rig, 0x0046, &[0x80]));
+    }
+
+    const MIC_START: [u8; 12] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00, 0x03, 0x01];
+
+    fn to_airpods_mic(packet: &[u8]) -> (u16, u16, Vec<u8>) {
+        (HANDLE, REMOTE, packet.to_vec())
+    }
+
+    fn stream_command(label: u8, signal: u8) -> (u16, u16, Vec<u8>) {
+        (HANDLE, 0x0045, vec![label << 4, signal, 0x04])
+    }
+
+    /// AAP open, Windows playing and the mic on; the app stops it: only the SUSPEND goes out.
+    fn playing_app_stops_mic(rig: &Rig) -> Arc<AapChannel> {
+        rig.connect();
+        rig.encrypt();
+        let ch = rig.open_aap();
+        windows_opens_a2dp(rig);
+        windows_starts(rig);
+        mic(rig, &ch, true);
+        assert!(rig.proxy.send(&ch, &STOP_MICROPHONE));
+        assert_eq!(rig.sent(), [stream_command(0xC, 0x09)]);
+        ch
+    }
+
+    #[test]
+    fn the_stream_is_suspended_around_a_mic_stop() {
+        let rig = Rig::new();
+        let ch = playing_app_stops_mic(&rig);
+        // Suspended: only now the STOP.
+        rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+        assert_eq!(rig.sent(), [to_airpods_mic(&STOP_MICROPHONE)]);
+        assert!(from_windows(&rig, 0b00, &l2(0x0046, &[0x80; 30])), "Windows' media is dropped meanwhile");
+        rig.advance(250);
+        mic(&rig, &ch, false);
+        rig.advance(MIC_STOP_SETTLE_MS - 1);
+        assert!(rig.sent().is_empty());
+        rig.advance(1);
+        assert_eq!(rig.sent(), [stream_command(0xD, 0x07)]);
+        rig.l2cap_in(0x0060, &[0xD2, 0x07]);
+        assert!(!windows_avdtp(&rig, 0x0046, &[0x80]));
+        assert!(rig.windows_acl().is_empty());
+        rig.advance(5000);
+        assert!(rig.sent().is_empty(), "one restart is enough");
+    }
+
+    #[test]
+    fn a_mic_stop_goes_out_at_once_while_windows_is_silent() {
+        let rig = Rig::new();
+        rig.connect();
+        rig.encrypt();
+        let ch = rig.open_aap();
+        windows_opens_a2dp(&rig);
+        mic(&rig, &ch, true);
+        assert!(rig.proxy.send(&ch, &STOP_MICROPHONE));
+        assert_eq!(rig.sent(), [to_airpods_mic(&STOP_MICROPHONE)]);
+        mic(&rig, &ch, false);
+        rig.advance(5000);
+        assert!(rig.sent().is_empty());
+    }
+
+    #[test]
+    fn a_mic_stop_is_sent_even_when_the_suspend_is_never_answered() {
+        let rig = Rig::new();
+        playing_app_stops_mic(&rig);
+        rig.advance(1000);
+        assert_eq!(rig.sent(), [to_airpods_mic(&STOP_MICROPHONE)]);
+        // Nor is the mic ever reported off: the stream starts again all the same.
+        rig.advance(MIC_STOP_STEP_MS);
+        assert_eq!(rig.sent(), [stream_command(0xD, 0x07)]);
+    }
+
+    #[test]
+    fn a_mic_stop_is_sent_even_when_the_suspend_is_refused() {
+        let rig = Rig::new();
+        playing_app_stops_mic(&rig);
+        rig.l2cap_in(0x0060, &[0xC3, 0x09, 0x04, 0x13]);
+        rig.advance(300);
+        assert_eq!(rig.sent(), [stream_command(0xD, 0x09)]);
+        rig.l2cap_in(0x0060, &[0xD3, 0x09, 0x04, 0x13]);
+        rig.advance(300);
+        assert_eq!(rig.sent(), [stream_command(0xE, 0x09)]);
+        rig.l2cap_in(0x0060, &[0xE3, 0x09, 0x04, 0x13]);
+        assert_eq!(rig.sent(), [to_airpods_mic(&STOP_MICROPHONE)]);
+        rig.advance(MIC_STOP_STEP_MS);
+        assert!(!windows_avdtp(&rig, 0x0046, &[0x80]), "the stream is free again");
+    }
+
+    #[test]
+    fn a_mic_started_again_at_once_never_gets_the_stop() {
+        let rig = Rig::new();
+        let ch = playing_app_stops_mic(&rig);
+        assert!(rig.proxy.send(&ch, &MIC_START));
+        assert_eq!(rig.sent(), [to_airpods_mic(&MIC_START)]);
+        rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+        assert_eq!(rig.sent(), [stream_command(0xD, 0x07)]);
+        rig.advance(5000);
+        assert!(!rig.sent().contains(&to_airpods_mic(&STOP_MICROPHONE)));
+    }
+
+    #[test]
+    fn a_mic_started_again_after_its_stop_lets_the_stream_go_on() {
+        let rig = Rig::new();
+        let ch = playing_app_stops_mic(&rig);
+        rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+        rig.sent();
+        assert!(rig.proxy.send(&ch, &MIC_START));
+        assert_eq!(rig.sent(), [stream_command(0xD, 0x07), to_airpods_mic(&MIC_START)]);
+    }
+
+    #[test]
+    fn music_paused_during_a_mic_stop_stays_paused() {
+        let rig = Rig::new();
+        let ch = playing_app_stops_mic(&rig);
+        rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+        rig.sent();
+        assert!(windows_avdtp(&rig, 0x0045, &[0x40, 0x09, 0x04]), "answered here");
+        mic(&rig, &ch, false);
+        rig.sent();
+        rig.advance(5000);
+        assert!(rig.sent().is_empty());
+        // Windows' next START reaches the AirPods.
+        assert!(!windows_avdtp(&rig, 0x0045, &[0x50, 0x07, 0x04]));
+    }
+
+    #[test]
+    fn closing_the_channel_sends_a_waiting_mic_stop_first() {
+        let rig = Rig::new();
+        let ch = playing_app_stops_mic(&rig);
+        rig.proxy.close(&ch);
+        let sent = rig.sent();
+        assert_eq!(sent[0], to_airpods_mic(&STOP_MICROPHONE));
+        assert_eq!(sent.len(), 2, "then the channel's Disconnection Request");
+        rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+        rig.advance(5000);
+        assert_eq!(rig.sent(), [stream_command(0xD, 0x07)], "the music goes on without the app");
     }
 
     #[test]
