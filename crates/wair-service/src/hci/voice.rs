@@ -69,6 +69,8 @@ pub(crate) struct VoiceLink {
     pub(crate) generation: u32,
     /// The app stopped it while a setup was in flight.
     pub(crate) stop_wanted: bool,
+    // A START from the owner arrived after Disconnect was sent but before its completion.
+    restart_on_close: bool,
     /// Our Disconnect was sent to try the next attempt, not to stop.
     pub(crate) retrying: bool,
     /// Waiting for the AirPods to suspend Windows' A2DP stream before the first attempt.
@@ -89,6 +91,7 @@ impl VoiceLink {
             tx_length: 0,
             generation: 0,
             stop_wanted: false,
+            restart_on_close: false,
             retrying: false,
             waiting_for_a2dp: false,
         }
@@ -330,7 +333,11 @@ impl State {
                 voice.retrying = false;
                 core.next_attempt(owner, true);
             } else {
+                let restart = voice.restart_on_close.then(|| voice.owner.clone());
                 core.end_voice(owner, 0, &format!("link closed, reason 0x{:02X}", e[5]));
+                if let Some(ch) = restart {
+                    core.start_voice(owner, &ch);
+                }
             }
             return None;
         }
@@ -507,6 +514,9 @@ impl Core {
 
     pub(crate) fn start_voice(&mut self, link: &mut Link, ch: &Arc<AapChannel>) {
         if let Some(running) = link.voice.as_mut() {
+            if running.step == VoiceStep::Stopping && !running.retrying && Arc::ptr_eq(&running.owner, ch) {
+                running.restart_on_close = true;
+            }
             running.stop_wanted = false;
             return;
         }
@@ -633,6 +643,7 @@ impl Core {
     pub(crate) fn stop_voice(&mut self, link: &mut Link, why: &str) {
         link.voice_wanted = None;
         let Some(v) = link.voice.as_mut() else { return };
+        v.restart_on_close = false;
         log::info!(target: "hfp", "{:012X}: stopping the voice link ({why})", link.address);
         match v.step {
             VoiceStep::Checking | VoiceStep::Up => {
@@ -875,6 +886,35 @@ mod tests {
         assert_eq!(*rig.events.voice.lock().unwrap(), [Some(VoiceLinkInfo { handle: 0x0102, tx_length: 60, transparent: true }), None]);
         assert_eq!(rig.sent()[0].2, rfcomm::data(6, b"\r\n+BCS: 2\r\n"));
         assert!(messages(&ch).is_empty());
+    }
+
+    #[test]
+    fn restart_waits_for_disconnect_and_a_later_stop_cancels_it() {
+        for cancel in [false, true] {
+            let rig = Rig::new();
+            let ch = gateway_open(&rig);
+            service_level(&rig);
+            rig.proxy.on_voice_message(&ch, &[msg::VOICE_CONTROL, 1]);
+            rig.sent();
+            at(&rig, "AT+BCS=127");
+            rig.commands();
+            rig.feed_event(0x2C, &sync_complete(0x00, 0x0102));
+            rig.proxy.on_voice_in(0x0102, &[1]);
+            rig.proxy.on_voice_message(&ch, &[msg::VOICE_CONTROL, 0]);
+            rig.proxy.on_voice_message(&ch, &[msg::VOICE_CONTROL, 1]);
+            if cancel {
+                rig.proxy.on_voice_message(&ch, &[msg::VOICE_CONTROL, 0]);
+            }
+            assert!(rig.sent().is_empty());
+            rig.feed_event(0x05, &[0x00, 0x02, 0x01, 0x16]);
+            let sent = rig.sent();
+            if cancel {
+                assert!(sent.is_empty());
+            } else {
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].2, rfcomm::data(6, b"\r\n+BCS: 127\r\n"));
+            }
+        }
     }
 
     #[test]
