@@ -496,3 +496,18 @@ fn hd_voice_turns_windows_hands_free_off() {
     assert!(rig.seen().contains(&Seen::HdVoice(PRO, true)));
     assert!(rig.profile.host_settings(PRO).hd_voice);
 }
+
+#[test]
+fn startup_retries_the_default_output_before_falling_back_to_last_used() {
+    let rig = Rig::start(|w, p| {
+        w.add(PRO, true, PRO_PID);
+        w.add(OTHER, true, 0x200A);
+        w.w().default_output = Some(OTHER);
+        w.queue(OTHER, [Err(121), Err(170)]);
+        p.set_last_used(PRO).unwrap();
+    });
+    rig.wait_attached(OTHER);
+    assert_eq!(rig.windows.opened(OTHER), 3);
+    assert_eq!(rig.windows.opened(PRO), 0);
+    assert!(rig.windows.w().disconnects.is_empty());
+}

@@ -625,6 +625,17 @@ impl Worker {
             }
             return;
         }
+        // At startup there is no link-up event to identify the active pair.
+        if address.is_none() {
+            let devices = self.platform().devices();
+            let mut up = devices.iter().filter(|d| d.up && self.can_auto_attach(d.address));
+            if up.clone().nth(1).is_some()
+                && let Some(d) = up.find(|d| self.platform().is_default_output(d.address) == Some(true))
+            {
+                self.attach(d.address, "startup default output", false);
+                return;
+            }
+        }
         let last = self.profile().last_used().unwrap_or(0);
         if self.can_auto_attach(last) && self.attach(last, if address.is_none() { "startup last-used" } else { "link-up last-used" }, false) {
             return;
