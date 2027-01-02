@@ -90,6 +90,7 @@ struct World {
     /// What `attach` answers.
     attach_ok: bool,
     connect_calls: u32,
+    attach_calls: u32,
 }
 
 #[derive(Default)]
@@ -126,6 +127,7 @@ impl NearbyHost for FakeHost {
 
     fn attach(&self, address: u64) -> bool {
         let mut w = self.w();
+        w.attach_calls += 1;
         if w.attach_ok {
             w.attached = Some(address);
         }
@@ -407,6 +409,25 @@ fn an_attach_that_lands_later_still_counts() {
     rig.nearby.connect(ADDRESS);
     late.join().unwrap();
     assert_eq!(rig.state(), Some(OfferState::Connected));
+}
+
+#[test]
+fn cancelling_one_pair_only_stops_its_own_attach_wait() {
+    let rig = Rig::new(false);
+    rig.host.w().link_on_connect = true;
+    rig.send(Advert::default());
+    let nearby = rig.nearby.clone();
+    let host = rig.host.clone();
+    let canceller = thread::spawn(move || {
+        eventually("waiting for attach", || host.w().attach_calls == 1);
+        nearby.cancel_pair(ADDRESS + 1);
+        assert_eq!(nearby.offers()[0].state, OfferState::Connecting);
+        nearby.cancel_pair(ADDRESS);
+    });
+    rig.nearby.connect(ADDRESS);
+    canceller.join().unwrap();
+    assert_eq!(rig.state(), Some(OfferState::Offer));
+    assert_eq!(rig.host.w().connect_calls, 1);
 }
 
 #[test]

@@ -522,7 +522,7 @@ impl Nearby {
             (Wait::Up, deadline) => {
                 log::info!("nearby: connect {}: link up, attaching", mac::format(address));
                 let deadline = deadline.max(Instant::now() + s.timings.ms(MIN_ATTACH_MS));
-                let attached = s.host.attach(address) || self.wait_attach(address, deadline);
+                let attached = s.host.attach(address) || self.wait_attach(address, id, deadline);
                 log::info!("nearby: connect {}: attached {attached}", mac::format(address));
                 if attached {
                     result = OfferState::Connected;
@@ -618,7 +618,7 @@ impl Nearby {
 
     /// `host.attach` failed, but its retries (or the link-up attach) may still attach the pair
     /// within the budget.
-    fn wait_attach(&self, address: u64, deadline: Instant) -> bool {
+    fn wait_attach(&self, address: u64, id: u64, deadline: Instant) -> bool {
         let s = &self.shared;
         loop {
             let seen = lock(&s.state).attaches;
@@ -627,6 +627,9 @@ impl Nearby {
             }
             let mut st = lock(&s.state);
             while st.attaches == seen {
+                if st.pairs.get(&address).and_then(|p| p.connect) != Some((id, true)) {
+                    return false;
+                }
                 let now = Instant::now();
                 if now >= deadline || st.stopped {
                     return false;
@@ -637,11 +640,17 @@ impl Nearby {
     }
 
     /// Stops waiting for every connect in progress; those offers go back to [`OfferState::Offer`].
-    pub fn cancel_connect(&self) {
+    pub fn cancel_connect(&self) { self.cancel_matching(None); }
+
+    /// Cancelling a single card must not interrupt another pair.
+    pub fn cancel_pair(&self, address: u64) { self.cancel_matching(Some(address)); }
+
+    fn cancel_matching(&self, address: Option<u64>) {
         let changed = {
             let mut st = lock(&self.shared.state);
             let mut changed = false;
             for pair in st.pairs.values_mut() {
+                if address.is_some_and(|a| a != pair.address) { continue; }
                 if let (Some(_), Some(offer)) = (pair.connect.take(), &mut pair.offer) {
                     log::info!("nearby: connect {} cancelled: offer {:?} -> Offer", mac::format(pair.address), offer.state);
                     offer.state = OfferState::Offer;

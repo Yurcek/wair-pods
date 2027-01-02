@@ -500,7 +500,7 @@ impl Runtime {
             c.cancelled.insert(address);
         }
         self.parts.moved.notify_all();
-        self.nearby.cancel_connect();
+        self.nearby.cancel_pair(address);
     }
 
     /// Stops the scan, the nearby logic and the manager, in that order.

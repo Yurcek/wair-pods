@@ -967,7 +967,7 @@ impl Core {
         rt.manager.disconnect()
     }
 
-    pub fn cancel_offer(&self) { self.with_runtime(|rt| rt.nearby.cancel_connect()); }
+    pub fn cancel_offer(&self, address: u64) { self.with_runtime(|rt| rt.nearby.cancel_pair(address)); }
 
     /// "Not now" or closing the popup: hides the offers and the case card until the next opening.
     pub fn dismiss(&self, addresses: &[u64]) {
