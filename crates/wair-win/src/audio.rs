@@ -111,6 +111,61 @@ pub fn hands_free_mic_in_use(address: u64) -> io::Result<bool> {
     Ok(false)
 }
 
+pub fn pair_audio_in_use(address: u64) -> io::Result<bool> { active_session(address, eAll) }
+
+fn active_session(address: u64, flow: windows::Win32::Media::Audio::EDataFlow) -> io::Result<bool> {
+    let container = bluetooth::container_id(address).ok_or_else(|| io::Error::other("Bluetooth container unavailable"))?;
+    let devices = enumerator().map_err(other)?;
+    // SAFETY: COM calls on live objects.
+    unsafe {
+        let endpoints = devices.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).map_err(other)?;
+        for i in 0..endpoints.GetCount().map_err(other)? {
+            let endpoint = endpoints.Item(i).map_err(other)?;
+            if !container_of(&endpoint).is_some_and(|c| same(&c, &container)) {
+                continue;
+            }
+            let manager = endpoint.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).map_err(other)?;
+            let sessions = manager.GetSessionEnumerator().map_err(other)?;
+            for j in 0..sessions.GetCount().map_err(other)? {
+                if sessions.GetSession(j).and_then(|s| s.GetState()).map_err(other)? == AudioSessionStateActive {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn filter_of(endpoint: &IMMDevice) -> Option<String> {
+    // SAFETY: the connector's allocated ID is copied before freeing it.
+    unsafe {
+        let topology = endpoint.Activate::<IDeviceTopology>(CLSCTX_ALL, None).ok()?;
+        let id = topology.GetConnector(0).ok()?.GetDeviceIdConnectedTo().ok()?;
+        if id.is_null() { return None; }
+        let filter = id.to_string().ok();
+        CoTaskMemFree(Some(id.0.cast()));
+        filter.filter(|s| !s.is_empty())
+    }
+}
+
+pub(crate) fn stereo_endpoint_active(address: u64) -> io::Result<bool> {
+    let Some(container) = bluetooth::container_id(address) else { return Ok(false) };
+    let devices = enumerator().map_err(other)?;
+    // SAFETY: COM objects remain alive throughout enumeration.
+    unsafe {
+        let endpoints = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(other)?;
+        for i in 0..endpoints.GetCount().map_err(other)? {
+            let endpoint = endpoints.Item(i).map_err(other)?;
+            if container_of(&endpoint).is_some_and(|c| same(&c, &container))
+                && filter_of(&endpoint).is_some_and(|id| !id.to_ascii_lowercase().contains(r"\\?\bthhfenum"))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Asks Windows to connect the pair's audio (A2DP and Hands-Free): pages it.
 pub fn connect(address: u64) -> io::Result<()> { one_shot(address, KSPROPERTY_ONESHOT_RECONNECT, false) }
 

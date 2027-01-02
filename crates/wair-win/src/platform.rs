@@ -46,7 +46,14 @@ impl Platform for WinPlatform {
         bluetooth::set_hands_free(address, enabled, changing)
     }
 
-    fn hands_free_enabled(&self, address: u64) -> bool { bluetooth::hands_free_on(address) }
+    fn hands_free_enabled(&self, address: u64) -> Option<bool> { bluetooth::hands_free_on(address) }
+
+    fn audio_idle(&self, address: u64) -> bool { audio::pair_audio_in_use(address).is_ok_and(|busy| !busy) }
+
+    fn safe_to_disable_hands_free(&self, address: u64) -> Option<bool> {
+        if !audio::stereo_endpoint_active(address).ok()? { return None; }
+        audio::pair_audio_in_use(address).ok().map(|busy| !busy)
+    }
 
     fn install_date(&self, address: u64) -> Option<u64> { bluetooth::install_date(address) }
     fn has_entry_dated(&self, address: u64, date: u64) -> bool { bluetooth::has_entry_dated(address, date) }

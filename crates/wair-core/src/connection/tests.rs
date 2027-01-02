@@ -38,6 +38,12 @@ struct World {
     hands_free: Vec<(u64, bool)>,
     /// Pairs whose Hands-Free is on in Windows.
     hands_free_on: HashSet<u64>,
+    services_unreadable: bool,
+    service_queries: usize,
+    missing_stereo: bool,
+    recording: bool,
+    playing: bool,
+    audio_queries: usize,
     install_dates: HashMap<u64, u64>,
     old_entries: HashSet<(u64, u64)>,
 }
@@ -47,6 +53,7 @@ struct FakeWindows {
     world: Mutex<World>,
     manager: Mutex<Weak<ConnectionManager>>,
     pairs: Mutex<Vec<Arc<FakePair>>>,
+    on_transient: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeWindows {
@@ -113,6 +120,11 @@ impl Platform for FakeWindows {
         changing();
         let mut w = self.w();
         w.hands_free.push((a, enabled));
+        if let Some(on_transient) = lock(&self.on_transient).take() {
+            drop(w);
+            on_transient();
+            return Err(io::Error::from_raw_os_error(87));
+        }
         if enabled {
             w.hands_free_on.insert(a);
         } else {
@@ -121,7 +133,21 @@ impl Platform for FakeWindows {
         Ok(())
     }
 
-    fn hands_free_enabled(&self, a: u64) -> bool { self.w().hands_free_on.contains(&a) }
+    fn hands_free_enabled(&self, a: u64) -> Option<bool> {
+        let mut w = self.w();
+        w.service_queries += 1;
+        (!w.services_unreadable).then(|| w.hands_free_on.contains(&a))
+    }
+
+    fn audio_idle(&self, _: u64) -> bool {
+        let w = self.w();
+        !w.playing && !w.recording
+    }
+    fn safe_to_disable_hands_free(&self, _: u64) -> Option<bool> {
+        let mut w = self.w();
+        w.audio_queries += 1;
+        (!w.missing_stereo).then_some(!w.recording && !w.playing)
+    }
 
     fn install_date(&self, a: u64) -> Option<u64> { self.w().install_dates.get(&a).copied() }
     fn has_entry_dated(&self, a: u64, date: u64) -> bool { self.w().old_entries.contains(&(a, date)) }
@@ -193,6 +219,7 @@ fn startup_attaches_the_last_used_pair() {
     let rig = Rig::start(|w, p| {
         w.add(PRO, true, PRO_PID);
         w.add(OTHER, true, PRO_PID);
+        w.w().hands_free_on.insert(OTHER);
         p.set_last_used(OTHER).unwrap();
     });
     rig.wait_attached(OTHER);
@@ -441,6 +468,117 @@ fn a_new_pairing_clears_remembered_capabilities() {
 
 /// The settle time at `FAST`.
 const SETTLE: Duration = Duration::from_millis(100);
+
+#[test]
+fn delayed_hands_free_task_ignores_a_session_that_has_already_switched() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.add(OTHER, false, PRO_PID);
+    });
+    rig.wait_attached(PRO);
+    let id = lock(&rig.manager.shared.current).session.as_ref().unwrap().id;
+    hands_free_on_attach(&rig.manager.shared, OTHER, id);
+    hands_free_on_attach(&rig.manager.shared, OTHER, id + 1);
+    assert!(!rig.windows.w().hands_free.iter().any(|&(a, _)| a == OTHER));
+}
+
+#[test]
+fn already_disabled_hands_free_is_not_written() {
+    let rig = Rig::start(|w, _| w.add(PRO, true, PRO_PID));
+    rig.wait_attached(PRO);
+    eventually("hands-free query", || rig.windows.w().service_queries > 0);
+    thread::sleep(SETTLE * 2);
+    let w = rig.windows.w();
+    assert!(w.hands_free.is_empty());
+    assert_eq!(w.audio_queries, 0);
+}
+
+#[test]
+fn hands_free_does_not_turn_off_on_an_unreadable_service_list() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.w().hands_free_on.insert(PRO);
+        w.w().services_unreadable = true;
+    });
+    eventually("unreadable hands-free", || rig.windows.w().service_queries >= 2);
+    assert!(rig.windows.w().hands_free.is_empty());
+    rig.windows.w().services_unreadable = false;
+    eventually("enumerated hands-free", || rig.windows.w().hands_free == [(PRO, false)]);
+}
+
+#[test]
+fn no_automatic_hands_free_change_without_a_stereo_endpoint() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.w().hands_free_on.insert(PRO);
+        w.w().missing_stereo = true;
+    });
+    eventually("bounded endpoint probes", || rig.windows.w().audio_queries == 3);
+    assert!(rig.windows.w().hands_free.is_empty());
+    assert!(rig.windows.w().hands_free_on.contains(&PRO));
+}
+
+#[test]
+fn attach_leaves_music_playing_until_the_pair_is_idle() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.w().hands_free_on.insert(PRO);
+        w.w().playing = true;
+    });
+    eventually("music still active", || rig.windows.w().audio_queries >= 2);
+    assert!(rig.windows.w().hands_free.is_empty());
+    assert!(rig.windows.w().disconnects.is_empty());
+    rig.windows.w().playing = false;
+    eventually("hands-free off", || rig.windows.w().hands_free == [(PRO, false)]);
+}
+
+#[test]
+fn hands_free_waits_while_recording_even_without_a_call_event() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.w().hands_free_on.insert(PRO);
+        w.w().recording = true;
+    });
+    eventually("recording active", || rig.windows.w().audio_queries >= 2);
+    assert!(rig.windows.w().hands_free.is_empty());
+    rig.windows.w().recording = false;
+    eventually("hands-free off", || rig.windows.w().hands_free == [(PRO, false)]);
+}
+
+#[test]
+fn automatic_retry_ignores_changed_preferences() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, false, PRO_PID);
+        w.w().hands_free_on.insert(PRO);
+    });
+    let profile = rig.profile.clone();
+    *lock(&rig.windows.on_transient) = Some(Box::new(move || {
+        let settings = HostSettings { disable_hands_free: false, ..profile.host_settings(PRO) };
+        profile.set_host_settings(PRO, settings).unwrap();
+    }));
+    rig.windows.set_up(PRO, true);
+    eventually("first attempt", || !rig.windows.w().hands_free.is_empty());
+    thread::sleep(SETTLE);
+    assert_eq!(rig.windows.w().hands_free, [(PRO, false)]);
+    assert!(rig.windows.w().hands_free_on.contains(&PRO));
+}
+
+#[test]
+fn automatic_retry_ignores_a_lost_session() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, false, PRO_PID);
+        w.w().hands_free_on.insert(PRO);
+    });
+    let windows = Arc::downgrade(&rig.windows);
+    *lock(&rig.windows.on_transient) = Some(Box::new(move || {
+        windows.upgrade().unwrap().set_up(PRO, false);
+    }));
+    rig.windows.set_up(PRO, true);
+    eventually("session ended", || !rig.windows.w().hands_free.is_empty() && rig.attached().is_none());
+    thread::sleep(SETTLE);
+    assert_eq!(rig.windows.w().hands_free, [(PRO, false)]);
+    assert!(rig.windows.w().hands_free_on.contains(&PRO));
+}
 
 #[test]
 fn hands_free_that_is_on_goes_off_once_the_audio_is_set_up() {
