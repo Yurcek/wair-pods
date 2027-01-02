@@ -248,6 +248,27 @@ pub fn failure_flag_args() -> Vec<String> { args(&["failureflag", NAME, "1"]) }
 
 pub fn delete_args() -> Vec<String> { args(&["delete", NAME]) }
 
+// The previous registration may still be pending deletion during an upgrade.
+fn register(mut attempt: impl FnMut() -> i32, mut wait: impl FnMut(Duration)) -> i32 {
+    let mut result = attempt();
+    for _ in 0..8 {
+        if !matches!(result, 1060 | 1072 | 1073) { break; }
+        wait(Duration::from_millis(500));
+        result = attempt();
+    }
+    result
+}
+
+#[test]
+fn registration_retries_only_transient_scm_states() {
+    let mut results = [1072, 1060, 1073, 0].into_iter();
+    assert_eq!(register(|| results.next().unwrap(), |_| {}), 0);
+    assert_eq!(register(|| 5, |_| unreachable!()), 5);
+    let mut waits = 0;
+    assert_eq!(register(|| 1072, |_| waits += 1), 1072);
+    assert_eq!(waits, 8);
+}
+
 /// Runs `sc.exe` without a window; prints its output on failure. The exit code.
 fn run_sc(args: &[String]) -> i32 {
     let child = Process::new("sc.exe")
@@ -274,8 +295,7 @@ fn run_sc(args: &[String]) -> i32 {
 /// `--install`: creates or updates the service, then starts it unless `start` is false.
 fn install(start: bool) -> i32 {
     let bin = quoted_exe();
-    let exists = service_exists();
-    let r = run_sc(&install_args(exists, &bin));
+    let r = register(|| run_sc(&install_args(service_exists(), &bin)), thread::sleep);
     if r != 0 {
         return r;
     }
