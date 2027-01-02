@@ -290,7 +290,7 @@ impl Session {
     /// Closes the channel, waits for every thread, and lets queued saves finish.
     pub fn close(&self) -> SessionEnd {
         log::info!("close session {}", crate::mac::format(self.inner.address));
-        self.inner.shutdown();
+        self.inner.close_transport();
         let end = self.wait();
         if let Some(run) = lock(&self.inner.heart_rate).take() {
             self.inner.signal(|_| run.stop.store(true, Ordering::SeqCst));
@@ -448,9 +448,31 @@ impl Inner {
 
     fn is_closed(&self) -> bool { lock(&self.signals).closed }
 
-    fn shutdown(&self) {
-        lock(&self.signals).closed = true;
+    fn mark_closed(&self) -> bool {
+        let first = !std::mem::replace(&mut lock(&self.signals).closed, true);
         self.wake.notify_all();
+        first
+    }
+
+    fn shutdown(&self) {
+        self.mark_closed();
+        self.transport.cancel();
+    }
+
+    /// A healthy channel may outlive the app's measurement worker. Block new
+    /// writes first, then best-effort stop both services without changing the
+    /// saved switch. Never wait behind an outstanding transport write.
+    fn close_transport(&self) {
+        if self.mark_closed()
+            && let Ok(_gate) = self.write_gate.try_lock()
+            && self.state.try_lock().is_ok_and(|st| matches!(st.heart_rate,
+                HeartRateStatus::Starting | HeartRateStatus::Streaming | HeartRateStatus::Failed))
+        {
+            for service in [aap::HEART_RATE_SERVICE, aap::HEART_RATE_LEGACY_SERVICE] {
+                let packet = aap::heart_rate_stream(self.next_sequence(), service, 0);
+                if self.transport.write(&packet, Duration::from_millis(100)).is_err() { break; }
+            }
+        }
         self.transport.cancel();
     }
 

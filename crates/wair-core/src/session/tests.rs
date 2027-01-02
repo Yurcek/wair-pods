@@ -425,6 +425,24 @@ fn the_heart_rate_switch_is_remembered() {
 }
 
 #[test]
+fn closing_a_live_session_stops_both_streams_but_preserves_the_switch() {
+    let rig = Rig::start(airpods(), FakeStore::with("A3063", |_| {}));
+    rig.attached();
+    assert_eq!(rig.session.set_heart_rate(true), Ok(true));
+    eventually("both requests", || rig.pair.written().iter().any(|p| p.len() == 29 && p[19] == aap::HEART_RATE_LEGACY_SERVICE));
+    rig.pair.send(data(&heart_rate_frame(74, 0x90, 1)));
+    eventually("active", || rig.session.state().heart_rate == HeartRateStatus::Streaming);
+    rig.session.close();
+    let w = rig.pair.written();
+    let stops = &w[w.len() - 2..];
+    assert!(stops.iter().all(|p| p.len() == 29 && p[25..] == [0; 4]));
+    assert_eq!((stops[0][19], stops[1][19]), (aap::HEART_RATE_SERVICE, aap::HEART_RATE_LEGACY_SERVICE));
+    assert!(rig.store.get().heart_rate);
+    rig.session.close();
+    assert_eq!(rig.pair.written().len(), w.len());
+}
+
+#[test]
 fn no_heart_rate_thread_starts_after_close() {
     let rig = Rig::start(airpods(), FakeStore::with("A3063", |_| {}));
     rig.attached();
