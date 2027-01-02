@@ -317,8 +317,9 @@ impl ConnectionManager {
         }
     }
 
-    /// Detach, disconnect audio, then drop the device link if needed. Wait up to 3 s per
-    /// accepted request. A link that stays up is a failure and the session is restored.
+    /// Detach, disconnect audio, then drop the device link if needed. Wait up to 3 s after
+    /// an accepted audio request and after any device request. A link that stays up is a failure
+    /// and the session is restored.
     pub fn disconnect(&self) -> bool { self.disconnect_pair(None, true) }
 
     /// Disconnect only the selected pair, with or without an AAP session.
@@ -341,14 +342,18 @@ impl ConnectionManager {
             if !sh.platform.is_up(a) || sh.idle(a) != IdleReason::UserDisconnected || lock(&sh.link_down).get(&a) == Some(&true) {
                 break;
             }
-            let (kind, result) = if attempt == 2 && user_requested {
+            let device = attempt == 2 && user_requested;
+            let (kind, result) = if device {
                 ("device", sh.platform.disconnect_device(a))
             } else {
                 ("audio", sh.platform.disconnect_audio(a))
             };
-            if let Err(e) = result {
+            if let Err(e) = &result {
                 log::warn!("disconnect {}: {kind} refused: {e}", mac(a));
-            } else {
+            }
+            // The last request can report an error and still close the link, a few ms after it
+            // returns: attaching again at once would reach for a link that is going down.
+            if device || result.is_ok() {
                 let timeout = sh.timings.ms(DISCONNECT_TIMEOUT_MS);
                 let (waits, _) = sh.link_down_cv
                     .wait_timeout_while(lock(&sh.link_down), timeout, |w| w.get(&a) == Some(&false))

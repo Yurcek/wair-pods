@@ -36,6 +36,8 @@ struct World {
     disconnect_drops_link: bool,
     disconnects: Vec<u64>,
     device_drops_link: bool,
+    /// The device request reports an error, whatever it does to the link.
+    refuse_device: bool,
     device_disconnects: Vec<u64>,
     hands_free: Vec<(u64, bool)>,
     /// Pairs whose Hands-Free is on in Windows.
@@ -112,15 +114,15 @@ impl Platform for FakeWindows {
     }
 
     fn disconnect_device(&self, a: u64) -> io::Result<()> {
-        let drops = {
+        let (refuse, drops) = {
             let mut w = self.w();
             w.device_disconnects.push(a);
-            w.device_drops_link
+            (w.refuse_device, w.device_drops_link)
         };
         if drops {
             self.set_up(a, false);
         }
-        Ok(())
+        if refuse { Err(io::Error::other("refused")) } else { Ok(()) }
     }
 
     fn set_hands_free(&self, a: u64, enabled: bool, changing: &mut dyn FnMut()) -> io::Result<()> {
@@ -351,6 +353,26 @@ fn disconnect_targets_the_device_if_audio_does_not_drop_the_link() {
         assert_eq!(rig.windows.w().device_disconnects, [PRO]);
         assert!(!rig.windows.is_up(PRO));
     }
+}
+
+#[test]
+fn a_device_request_that_reports_an_error_still_gets_time_to_drop_the_link() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.w().refuse_device = true;
+    });
+    rig.wait_attached(PRO);
+    let windows = rig.windows.clone();
+    // The radio drops the link a little after the request has returned.
+    let radio = thread::spawn(move || {
+        eventually("device request", || !windows.w().device_disconnects.is_empty());
+        thread::sleep(Duration::from_millis(5));
+        windows.set_up(PRO, false);
+    });
+    assert!(rig.manager.disconnect());
+    radio.join().unwrap();
+    assert_eq!(rig.attached(), None);
+    assert_eq!(rig.windows.opened(PRO), 1, "no attach while the link is closing");
 }
 
 #[test]
