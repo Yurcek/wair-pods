@@ -220,6 +220,70 @@ fn a_flickering_lid_flag_keeps_one_offer() {
     assert_eq!(rig.state(), None);
 }
 
+/// Both buds out of a closed case, idle: a bud outside the case keeps advertising the lid byte
+/// from the last time it was inside (it reads "open" once the buds were taken out), and can
+/// report itself in the case for a single advert. Nothing may count as an opening.
+#[test]
+fn buds_out_of_a_closed_case_raise_no_opening_from_stale_flags() {
+    let rig = Rig::new(false);
+    // The opening that let the buds out.
+    rig.send(Advert::default().closed());
+    rig.send(Advert::default());
+    assert_eq!(rig.state(), Some(OfferState::Offer));
+    rig.nearby.dismiss(ADDRESS);
+    rig.took();
+
+    // The buds are taken out: that one edge is real.
+    let out = Advert { in_case: 0, ..Advert::default() };
+    rig.send(out);
+    assert_eq!(rig.took().into_iter().filter(|e| e.starts_with("opened")).count(), 1);
+
+    // Both buds out, the lid closed: the stale lid byte flaps, slowly enough for the lid to settle
+    // closed (1 s scaled) between two adverts, and one advert misreports a bud in the case.
+    for _ in 0..3 {
+        rig.send(out.closed());
+        thread::sleep(Duration::from_millis(50));
+        rig.send(Advert::default());
+        rig.send(out);
+    }
+    let took = rig.took();
+    assert!(took.iter().all(|e| e == "case lid true"), "{took:?}");
+    assert_eq!(rig.state(), None);
+
+    // Idle buds advertise sparsely: the pair goes gone and comes back with the same stale byte.
+    eventually("gone", || !rig.nearby.is_nearby(ADDRESS));
+    rig.took();
+    rig.send(out);
+    let took = rig.took();
+    assert!(!took.iter().any(|e| e.starts_with("opened") || e == "offers"), "{took:?}");
+    assert_eq!(rig.state(), None);
+}
+
+/// A bud counts as back in the case once a second advert says so; the lid opening it reports
+/// then counts, and a bud leaving the case is seen at once.
+#[test]
+fn a_single_in_case_advert_does_not_open_the_case() {
+    let rig = Rig::new(false);
+    let out = Advert { in_case: 0, ..Advert::default() };
+    rig.send(out);
+    assert_eq!(rig.state(), None);
+    rig.took();
+    // One advert reporting a bud in the case with the lid open: nothing, nor after the next.
+    rig.send(Advert::default());
+    assert_eq!(rig.state(), None);
+    rig.send(out);
+    assert!(!rig.took().iter().any(|e| e.starts_with("opened") || e == "offers"));
+    // A bud really put back: the next advert agrees, and the opening it reports counts.
+    rig.send(Advert::default());
+    assert_eq!(rig.state(), None);
+    rig.send(Advert::default());
+    assert_eq!(rig.state(), Some(OfferState::Offer));
+    assert!(rig.took().iter().any(|e| e.starts_with("opened")));
+    // Leaving the case is seen at once.
+    rig.send(out);
+    assert!(rig.took().iter().any(|e| e.starts_with("opened")));
+}
+
 #[test]
 fn adverts_of_other_pairs_or_tampered_ones_do_nothing() {
     let rig = Rig::new(false);

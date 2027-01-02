@@ -4,6 +4,10 @@
 //! keys, and when its encrypted levels confirm the clear ones. An offer appears when that pair's lid
 //! opens (first advert with the lid open after closed or unseen) with at least one bud in the case,
 //! while its link to Windows is down; closing the lid removes it unless it is connecting.
+//! Both flags come from a bud in the case: a bud outside it keeps advertising the lid byte from
+//! the last time it was inside, and can report itself in the case for a single advert, so the lid
+//! is read only while a bud is in the case, and a bud counts as in the case once a second advert
+//! says so (at once after an absence).
 //! [`Nearby::dismiss`] removes it, and only the next opening shows it again. Single-battery models
 //! (AirPods Max) have no lid or case signal: their offer appears when the pair starts advertising
 //! after being gone, and a dismissal lasts until it is gone again. 45 s without adverts = gone
@@ -148,6 +152,8 @@ struct Pair {
     lid_open: bool,
     /// Last advert's bud-in-case flag.
     bud_in_case: bool,
+    /// A single unconfirmed in-case report after both buds were out.
+    in_case_once: bool,
     /// Last advert: both buds in the case.
     both_in_case: bool,
     /// Last advert: lid closed with both buds in the case (the case sends a short burst, then goes silent).
@@ -441,6 +447,7 @@ impl Nearby {
                                 present: false,
                                 lid_open: false,
                                 bud_in_case: false,
+                                in_case_once: false,
                                 both_in_case: false,
                                 in_closed_case: false,
                                 closed_since: None,
@@ -707,20 +714,28 @@ fn update(pair: &mut Pair, data: &[u8], model: &'static AirPodsModel, batteries:
         pair.present = true;
     }
     let was_open = pair.lid_open;
-    if proximity::is_lid_open(data) {
+    // A bud outside the case can report itself in the case for a single advert: a bud counts as in
+    // the case at once when the pair already believes one is (or just came back), and otherwise
+    // once the next advert says so too. A real bud stays there, a misreport does not.
+    let claimed = proximity::is_bud_in_case(data);
+    let bud_in_case = claimed && (arrived || pair.bud_in_case || pair.in_case_once);
+    pair.in_case_once = claimed && !bud_in_case;
+    // A bud outside the case cannot see the lid and keeps advertising the lid byte from the last
+    // time it was inside ("open", once the buds were taken out): the lid is read only while a bud
+    // is in the case, and the lid state otherwise stays as it was.
+    if bud_in_case && proximity::is_lid_open(data) {
         pair.closed_since = None;
         pair.lid_open = true;
-    } else if !was_open || proximity::are_both_in_case(data) || model.single_battery {
+    } else if bud_in_case && (!was_open || proximity::are_both_in_case(data) || model.single_battery) {
         pair.closed_since = None;
         pair.lid_open = false;
-    } else {
+    } else if bud_in_case {
         let since = *pair.closed_since.get_or_insert(now);
         if now.duration_since(since) >= settle {
             pair.closed_since = None;
             pair.lid_open = false;
         }
     }
-    let bud_in_case = proximity::is_bud_in_case(data);
     if arrived || was_open != pair.lid_open || bud_in_case != pair.bud_in_case {
         log::info!(
             "nearby: {} lid {}, bud in case {bud_in_case}, link up {}",
@@ -729,7 +744,7 @@ fn update(pair: &mut Pair, data: &[u8], model: &'static AirPodsModel, batteries:
             pair.link_up
         );
     }
-    let both_in_case = proximity::are_both_in_case(data);
+    let both_in_case = bud_in_case && proximity::are_both_in_case(data);
     if pair.connect.is_some() && !model.single_battery && ((pair.both_in_case && !both_in_case) || (!was_open && pair.lid_open)) {
         pair.woke = true;
     }
@@ -839,6 +854,8 @@ fn expiry_loop(s: &Shared) {
             pair.closed_since = None;
             // So the first advert after the absence neither misses nor fakes a "bud left the case" edge.
             pair.bud_in_case = false;
+            pair.in_case_once = false;
+            pair.both_in_case = false;
             log::info!("nearby: {} gone (no adverts for 45 s), offer {:?}", mac::format(pair.address), pair.offer.as_ref().map(|o| o.state));
             if pair.offer.as_ref().is_some_and(|o| matches!(o.state, OfferState::Offer | OfferState::Failed)) {
                 pair.offer = None;
