@@ -49,6 +49,7 @@ impl Platform for Guarded {
     fn open_aap(&self, a: u64) -> Result<Arc<dyn Transport>, u32> { self.windows.open_aap(a) }
     fn is_default_output(&self, a: u64) -> Option<bool> { self.windows.is_default_output(a) }
     fn disconnect_audio(&self, a: u64) -> io::Result<()> { self.windows.disconnect_audio(a) }
+    fn disconnect_device(&self, a: u64) -> io::Result<()> { self.windows.disconnect_device(a) }
     fn set_hands_free(&self, a: u64, enabled: bool, changing: &mut dyn FnMut()) -> io::Result<()> {
         if self.hands_free {
             return self.windows.set_hands_free(a, enabled, changing);

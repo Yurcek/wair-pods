@@ -48,6 +48,8 @@ pub trait Platform: Send + Sync + 'static {
     fn is_default_output(&self, address: u64) -> Option<bool>;
     /// Asks Windows to drop the pair's audio link.
     fn disconnect_audio(&self, address: u64) -> io::Result<()>;
+    /// Drops the device's ACL link when closing the audio profiles was not enough.
+    fn disconnect_device(&self, address: u64) -> io::Result<()>;
     /// Turns Windows' Hands-Free service for the pair on or off; `changing` runs just before a real
     /// change. Errors carry the Win32 code.
     fn set_hands_free(&self, address: u64, enabled: bool, changing: &mut dyn FnMut()) -> io::Result<()>;
@@ -315,19 +317,17 @@ impl ConnectionManager {
         }
     }
 
-    /// Mac-like full disconnect: detaches at once, then asks Windows to drop the audio link, again
-    /// if it is still up 3 s later. False when there is no session or both requests failed (the
-    /// pair is then attached again). Blocks for up to 6 s.
+    /// Detach, disconnect audio, then drop the device link if needed. Wait up to 3 s per
+    /// accepted request. A link that stays up is a failure and the session is restored.
     pub fn disconnect(&self) -> bool { self.disconnect_pair(None, true) }
 
-    /// The same for a pair with no session (an adapter AAP cannot use): only its link is dropped,
-    /// and it is held back from attaching as after a Disconnect.
+    /// Disconnect only the selected pair, with or without an AAP session.
     pub fn disconnect_link(&self, address: u64) -> bool { self.disconnect_pair(Some(address), true) }
 
     /// A failed Windows disconnect must not start an unsolicited AAP session.
     pub fn reject_auto_link(&self, address: u64) -> bool { self.disconnect_pair(Some(address), false) }
 
-    fn disconnect_pair(&self, pair: Option<u64>, restore_on_failure: bool) -> bool {
+    fn disconnect_pair(&self, pair: Option<u64>, user_requested: bool) -> bool {
         let sh = &self.shared;
         let (tx, rx) = mpsc::channel();
         sh.post(Command::DisconnectBegin(pair, tx));
@@ -336,40 +336,38 @@ impl ConnectionManager {
             return false;
         };
         *lock(&sh.disconnecting) = Some(a);
-        let mut accepted = false;
-        // Checked again before attempt 2: a lid open or Connect within the wait clears the flag,
-        // and a second request would drop the link the user just reconnected.
+        // A lid open or Connect can supersede the request while we wait. Never drop a new link.
         for attempt in 1..=2 {
-            if !sh.platform.is_up(a) || sh.idle(a) != IdleReason::UserDisconnected {
+            if !sh.platform.is_up(a) || sh.idle(a) != IdleReason::UserDisconnected || lock(&sh.link_down).get(&a) == Some(&true) {
                 break;
             }
-            match sh.platform.disconnect_audio(a) {
-                Err(e) => {
-                    log::info!("disconnect {}: attempt {attempt}/2 refused: {e}", mac(a));
-                    continue;
+            let (kind, result) = if attempt == 2 && user_requested {
+                ("device", sh.platform.disconnect_device(a))
+            } else {
+                ("audio", sh.platform.disconnect_audio(a))
+            };
+            if let Err(e) = result {
+                log::warn!("disconnect {}: {kind} refused: {e}", mac(a));
+            } else {
+                let timeout = sh.timings.ms(DISCONNECT_TIMEOUT_MS);
+                let (waits, _) = sh.link_down_cv
+                    .wait_timeout_while(lock(&sh.link_down), timeout, |w| w.get(&a) == Some(&false))
+                    .unwrap_or_else(|e| e.into_inner());
+                if waits.get(&a) == Some(&true) {
+                    break;
                 }
-                Ok(()) => accepted = true,
+                log::info!("disconnect {}: no link-down event after {kind} request", mac(a));
             }
-            let waits = lock(&sh.link_down);
-            let timeout = sh.timings.ms(DISCONNECT_TIMEOUT_MS);
-            let (waits, _) = sh
-                .link_down_cv
-                .wait_timeout_while(waits, timeout, |w| w.get(&a) == Some(&false))
-                .unwrap_or_else(|e| e.into_inner());
-            if waits.get(&a) == Some(&true) {
-                break;
-            }
-            log::info!("disconnect {}: link still up after attempt {attempt}", mac(a));
+            // A recheck may synchronously deliver link_changed, so release the wait lock first.
+            sh.platform.recheck(a);
         }
         lock(&sh.link_down).remove(&a);
         *lock(&sh.disconnecting) = None;
-        let up = sh.platform.is_up(a);
-        log::info!("disconnect {}: link {}, accepted by Windows={accepted}", mac(a), if up { "up" } else { "down" });
-        if accepted || !up {
+        if !sh.platform.is_up(a) {
             return true;
         }
-        log::warn!("disconnect {} -> false (both requests failed)", mac(a));
-        if restore_on_failure { sh.post(Command::DisconnectFailed(a)); }
+        log::warn!("disconnect {} failed: link still up", mac(a));
+        if user_requested { sh.post(Command::DisconnectFailed(a)); }
         false
     }
 

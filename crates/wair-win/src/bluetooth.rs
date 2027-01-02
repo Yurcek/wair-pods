@@ -21,6 +21,7 @@ use windows_sys::Win32::Devices::Properties::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, DEVPROPKEY, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
 use crate::wide;
@@ -104,6 +105,22 @@ pub fn find_paired(address: u64) -> Option<PairedDevice> {
     // SAFETY: the find handle is open.
     unsafe { BluetoothFindRadioClose(find) };
     found
+}
+
+/// bthioctl.h: BTH_CTL(3) takes a BTH_ADDR and leaves the pairing intact.
+pub(crate) fn disconnect_device(address: u64) -> io::Result<()> {
+    const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
+    let device = find_paired(address).filter(PairedDevice::connected)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no connected Bluetooth radio for the pair"))?;
+    let mut returned = 0;
+    // SAFETY: the radio, 64-bit address and byte count live through this synchronous request.
+    let ok = unsafe {
+        DeviceIoControl(
+            device.radio.0, IOCTL_BTH_DISCONNECT_DEVICE, ptr::from_ref(&address).cast(), size_of::<u64>() as u32,
+            ptr::null_mut(), 0, &mut returned, ptr::null_mut(),
+        )
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Whether the device is connected through the radio at `radio_path`.
