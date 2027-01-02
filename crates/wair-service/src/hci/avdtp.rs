@@ -701,6 +701,54 @@ mod tests {
     }
 
     #[test]
+    fn close_during_music_preserves_mic_recovery() {
+        let rig = Rig::new();
+        rig.connect();
+        rig.encrypt();
+        let ch = rig.open_aap();
+        windows_opens_a2dp(&rig);
+        windows_starts(&rig);
+        mic(&rig, &ch, true);
+        rig.sent();
+        rig.proxy.close(&ch);
+        let mut out = rig.sent();
+        mic(&rig, &ch, false);
+        out.extend(rig.sent());
+        assert!(out.iter().any(|(_,cid,p)| *cid==0x0045 && p.get(1)==Some(&9)), "missing A2DP recovery: {out:?}");
+        rig.l2cap_in(0x0060, &[0xC2, 0x09]);
+        assert_eq!(rig.sent(), [(HANDLE, 0x0045, vec![0xD0, 0x07, 0x04])]);
+    }
+
+    #[test]
+    fn close_when_mic_idle_or_already_off() {
+        for was_on in [true,false] {
+            let rig = Rig::new();
+            rig.connect();
+            rig.encrypt();
+            let ch = rig.open_aap();
+            if was_on { mic(&rig,&ch,true); mic(&rig,&ch,false); }
+            rig.sent();
+            rig.proxy.close(&ch);
+            let out = rig.sent();
+            assert_eq!(out.len(),1);
+            assert_eq!(out[0].2[0],6);
+        }
+    }
+
+    #[test]
+    fn close_after_link_lost() {
+        let rig = Rig::new();
+        rig.connect();
+        rig.encrypt();
+        let ch = rig.open_aap();
+        mic(&rig,&ch,true);
+        rig.disconnect(HANDLE);
+        rig.sent();
+        rig.proxy.close(&ch);
+        assert!(rig.sent().is_empty());
+    }
+
+    #[test]
     fn mic_stop_restarts_the_stream() {
         let rig = Rig::new();
         playing_mic_stopped(&rig);

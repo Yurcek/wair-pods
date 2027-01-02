@@ -814,7 +814,8 @@ impl HciProxy {
         false
     }
 
-    /// Closes the channel for the app, disconnecting it at the AirPods if the link is still up.
+    /// Closes the channel for the app, stopping any active mic stream before disconnecting
+    /// it at the AirPods so an app exit or crash does not destabilize the audio link.
     pub fn close(&self, ch: &Arc<AapChannel>) {
         let mut st = self.lock();
         let State { links, core } = &mut *st;
@@ -827,8 +828,19 @@ impl HciProxy {
         if !link.has_aap(ch) {
             return;
         }
-        if ch.remote_cid() != 0 {
-            core.signal(link, None, 0x06, &cids(ch.remote_cid(), ch.local_cid), 0);
+        let remote_cid = ch.remote_cid();
+        if remote_cid != 0 {
+            if ch.is_open() && (link.mic_streaming || link.mic_reported) {
+                let now = core.now();
+                core.send_l2cap(link.handle, remote_cid, &STOP_MICROPHONE);
+                link.mic_streaming = false;
+                link.mic_changed_at = now;
+                link.mic_stop_sent_at = now;
+                // Closing AAP discards the mic-off notification that normally triggers recovery.
+                if link.mic_reported { core.restart_a2dp_after_mic(link); }
+                log::info!(target: "aap", "{:012X}: mic STOP before closing channel 0x{:04X}", link.address, ch.local_cid);
+            }
+            core.signal(link, None, 0x06, &cids(remote_cid, ch.local_cid), 0);
         }
         log::info!(target: "aap", "{:012X}: channel 0x{:04X} closed by the app", link.address, ch.local_cid);
         drop_channel(link, ch);
@@ -3068,6 +3080,39 @@ mod tests {
         c.extend_from_slice(&handle.to_le_bytes());
         c.extend_from_slice(&[0; 15]);
         c
+    }
+
+    #[test]
+    fn closing_aap_stops_streaming_mic_before_disconnect_and_is_idempotent() {
+        let rig = Rig::new();
+        rig.connect();
+        rig.encrypt();
+        let ch = rig.open_aap();
+        assert!(rig.proxy.send(&ch, &MIC_START));
+        rig.sent();
+        rig.proxy.close(&ch);
+        let sent = rig.sent();
+        assert_eq!(sent.len(), 2, "expected STOP_MICROPHONE then L2CAP Disconnection Request");
+        assert_eq!(sent[0], (HANDLE, REMOTE, STOP_MICROPHONE.to_vec()));
+        assert_eq!(sent[1].0, HANDLE);
+        assert_eq!(sent[1].1, 0x0001);
+        assert_eq!(sent[1].2[0], 0x06);
+        // Closing again must not emit duplicate disconnect signaling.
+        rig.proxy.close(&ch);
+        assert!(rig.sent().is_empty());
+    }
+
+    #[test]
+    fn close_during_configuration_disconnects() {
+        let rig = Rig::new();
+        rig.connect();
+        rig.encrypt();
+        let ch = rig.proxy.begin_open(ADDRESS).unwrap();
+        rig.sent();
+        rig.signal_in(0x03, 0xC0, &[0x41, 0, 0x40, 0x7F, 0, 0, 0, 0]);
+        rig.sent();
+        rig.proxy.close(&ch);
+        assert_eq!(rig.sent_signals(), [(0x06, 0xC2, vec![0x41, 0, 0x40, 0x7F])]);
     }
 
     #[test]
