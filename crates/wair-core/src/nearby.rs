@@ -104,6 +104,8 @@ pub trait NearbyHost: Send + Sync + 'static {
     fn cipher(&self, key: &[u8; 16]) -> Option<Box<dyn BlockCipher + Send>>;
     /// Asks Windows to connect the pair's audio: the only place that pages the AirPods.
     fn connect_audio(&self, address: u64) -> io::Result<()>;
+    /// Refresh a missing Windows notification before repeating a page.
+    fn recheck_link(&self, _address: u64) {}
     /// Switches the session to the pair (`ConnectionManager::connect`); blocks.
     fn attach(&self, address: u64) -> bool;
     /// The address of the attached session.
@@ -560,6 +562,12 @@ impl Nearby {
         let mut deadline = Instant::now() + s.timings.ms(LINK_TIMEOUT_MS);
         let mut renewed = false;
         loop {
+            // A failed AAP attach can leave the audio link up. A retry then needs only AAP.
+            match self.wait_link(address, id, Instant::now(), false) {
+                Wait::Up => return (Wait::Up, deadline),
+                Wait::Cancelled => return (Wait::Cancelled, deadline),
+                _ => {}
+            }
             match s.host.connect_audio(address) {
                 Ok(()) => log::info!("nearby: connect {}: audio connect requested", mac::format(address)),
                 Err(e) => log::info!("nearby: connect {}: audio connect refused: {e}", mac::format(address)),
@@ -576,7 +584,14 @@ impl Nearby {
                     renewed = true;
                     deadline = Instant::now() + s.timings.ms(LINK_TIMEOUT_MS);
                 }
-                Wait::Timeout if Instant::now() < deadline => {}
+                Wait::Timeout => {
+                    // This may synchronously deliver link_changed, so do it outside the lock.
+                    s.host.recheck_link(address);
+                    let current = self.wait_link(address, id, Instant::now(), false);
+                    if current != Wait::Timeout || Instant::now() >= deadline {
+                        return (current, deadline);
+                    }
+                }
                 _ => return (wait, deadline),
             }
         }

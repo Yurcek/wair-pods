@@ -87,6 +87,7 @@ struct World {
     attached: Option<u64>,
     /// What `connect_audio` does: bring the link up.
     link_on_connect: bool,
+    link_without_event: bool,
     /// What `attach` answers.
     attach_ok: bool,
     connect_calls: u32,
@@ -107,6 +108,14 @@ impl NearbyHost for FakeHost {
     fn devices(&self) -> Vec<KnownDevice> { self.w().devices.clone() }
     fn keys(&self, address: u64) -> Option<ProximityKeys> { self.w().keys.get(&address).cloned() }
     fn cipher(&self, key: &[u8; 16]) -> Option<Box<dyn BlockCipher + Send>> { Some(Box::new(Xor(key[0]))) }
+
+    fn recheck_link(&self, address: u64) {
+        let missed = self.w().link_without_event;
+        if missed {
+            self.w().devices[0].link_up = true;
+            self.nearby().link_changed(address, true);
+        }
+    }
 
     fn connect_audio(&self, address: u64) -> io::Result<()> {
         let up = {
@@ -373,6 +382,30 @@ fn a_failure_with_a_bud_out_keeps_the_usual_advice() {
     rig.send(Advert::default());
     rig.nearby.connect(ADDRESS);
     assert_eq!(rig.offer().map(|o| (o.state, o.take_out)), Some((OfferState::Failed, false)));
+}
+
+#[test]
+fn retry_on_an_existing_link_skips_audio_paging() {
+    let rig = Rig::new(false);
+    rig.host.w().link_on_connect = true;
+    rig.send(Advert::default());
+    rig.nearby.connect(ADDRESS);
+    assert_eq!(rig.state(), Some(OfferState::Failed));
+    rig.host.w().attach_ok = true;
+    rig.nearby.connect(ADDRESS);
+    assert_eq!(rig.host.w().connect_calls, 1);
+    assert_eq!(rig.state(), Some(OfferState::Connected));
+}
+
+#[test]
+fn a_missed_windows_notification_is_recovered_before_paging_again() {
+    let rig = Rig::new(false);
+    rig.host.w().link_without_event = true;
+    rig.host.w().attach_ok = true;
+    rig.send(Advert::default());
+    rig.nearby.connect(ADDRESS);
+    assert_eq!(rig.state(), Some(OfferState::Connected));
+    assert_eq!(rig.host.w().connect_calls, 1);
 }
 
 #[test]

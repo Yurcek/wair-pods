@@ -251,6 +251,9 @@ impl NearbyHost for Host {
     fn cipher(&self, key: &[u8; 16]) -> Option<Box<dyn BlockCipher + Send>> {
         Aes128::new(key).ok().map(|c| Box::new(c) as Box<dyn BlockCipher + Send>)
     }
+    fn recheck_link(&self, address: u64) {
+        if let Some(manager) = self.parts.manager() { manager.recheck_missing_link(address); }
+    }
     fn connect_audio(&self, address: u64) -> std::io::Result<()> { audio::connect(address) }
     fn attach(&self, address: u64) -> bool { self.parts.manager().is_some_and(|m| m.connect(address)) }
     fn attached(&self) -> Option<u64> { self.parts.manager()?.session().map(|s| s.address()) }

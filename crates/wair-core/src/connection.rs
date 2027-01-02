@@ -268,6 +268,14 @@ impl ConnectionManager {
             .collect()
     }
 
+    /// Refresh a listed device if its link notification may have been missed.
+    pub fn recheck_missing_link(&self, address: u64) {
+        let platform = &self.shared.platform;
+        if !platform.is_up(address) && platform.is_listed(address) {
+            platform.recheck(address);
+        }
+    }
+
     /// The link of a paired pair went up or down (from the Bluetooth link's notifications).
     pub fn link_changed(&self, address: u64, up: bool) {
         log::info!("link {} {}", mac(address), if up { "up" } else { "down" });

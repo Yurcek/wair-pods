@@ -227,6 +227,17 @@ fn startup_without_the_last_used_takes_any_pair_that_is_up() {
 }
 
 #[test]
+fn manual_recheck_only_queries_a_listed_missing_link() {
+    let rig = Rig::start(|w, _| {
+        w.add(PRO, true, PRO_PID);
+        w.add(OTHER, false, PRO_PID);
+    });
+    rig.wait_attached(PRO);
+    for a in [PRO, OTHER, OTHER + 1] { rig.manager.recheck_missing_link(a); }
+    assert_eq!(rig.windows.w().rechecks, [OTHER]);
+}
+
+#[test]
 fn a_busy_channel_is_retried() {
     let rig = Rig::start(|w, _| {
         w.add(PRO, true, PRO_PID);
