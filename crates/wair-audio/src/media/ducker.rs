@@ -30,6 +30,17 @@ pub const QUIET_MS: u64 = 2000;
 /// The endpoint stores volume in dB steps, so a scalar read back can differ slightly from the one set.
 const SAME_VOLUME_TOLERANCE: f32 = 0.005;
 
+/// Endpoint reads and writes can briefly fail when Bluetooth changes audio modes.
+/// Retry only I/O errors, on the ducker worker, keeping the original endpoint open.
+/// A changed volume is a successful check and must never trigger another write.
+fn retry_endpoint(mut operation: impl FnMut() -> Option<bool>) -> Option<bool> {
+    for delay in [0, 20, 60] {
+        if delay != 0 { thread::sleep(std::time::Duration::from_millis(delay)); }
+        if let Some(result) = operation() { return Some(result); }
+    }
+    None
+}
+
 /// Share of the way from the ducked volume back to the start volume, indexed by level 0..7 (0
 /// unused). Levels 1-2 are the lowest; Apple's captures only say intermediate values are
 /// intermediate volumes, so the five values between the floor (2) and normal (8) get equal steps
@@ -216,11 +227,14 @@ impl DuckerMachine {
         if !self.active {
             return;
         }
-        if self.is_still_ours(volume) {
-            self.set_volume(volume, self.start);
-            log::info!("ducker: restore to {:.2}", self.start);
-        } else {
-            log::info!("ducker: restore skipped: volume changed by the user while ducked");
+        // Recheck ownership on every attempt, including after a failed write.
+        match retry_endpoint(|| {
+            if !self.level_matches(volume)? { return Some(false); }
+            volume.set(self.start).then_some(true)
+        }) {
+            Some(true) => log::info!("ducker: restored to {:.2}", self.start),
+            Some(false) => log::info!("ducker: restore skipped: endpoint volume changed"),
+            None => log::warn!("ducker: unable to restore volume after retries"),
         }
         self.end_episode(volume);
     }
@@ -255,7 +269,7 @@ impl DuckerMachine {
             self.active = true;
             log::info!("ducker: episode start: volume {start:.2}");
         } else if !self.is_still_ours(volume) {
-            log::info!("ducker: level {level}: volume changed by the user while ducked, kept; episode ended");
+            log::info!("ducker: level {level}: volume changed or unavailable, episode ended");
             self.end_episode(volume);
             return;
         }
@@ -271,7 +285,7 @@ impl DuckerMachine {
             return;
         }
         if !self.is_still_ours(volume) {
-            log::info!("ducker: lower to changed: volume changed by the user while ducked, kept; episode ended");
+            log::info!("ducker: lower to changed: volume changed or unavailable, episode ended");
             self.end_episode(volume);
             return;
         }
@@ -288,8 +302,13 @@ impl DuckerMachine {
         log::info!("ducker: {reason}: lower to {percent} % = {ducked:.2}, volume {level:.2} (start {:.2})", self.start);
     }
 
+    fn level_matches(&self, volume: &mut dyn EndpointVolume) -> Option<bool> {
+        let Some(set) = self.set else { return Some(false) };
+        Some((volume.get()? - set).abs() <= SAME_VOLUME_TOLERANCE)
+    }
+
     fn is_still_ours(&self, volume: &mut dyn EndpointVolume) -> bool {
-        self.set.is_some_and(|set| volume.get().is_some_and(|current| (current - set).abs() <= SAME_VOLUME_TOLERANCE))
+        retry_endpoint(|| self.level_matches(volume)) == Some(true)
     }
 
     fn end_episode(&mut self, volume: &mut dyn EndpointVolume) {
@@ -460,6 +479,9 @@ mod tests {
         level: f32,
         open: bool,
         unavailable: bool,
+        fail_read: bool,
+        fail_write: bool,
+        manual_on_failure: Option<f32>,
         opens: u32,
         sets: Vec<f32>,
     }
@@ -474,9 +496,15 @@ mod tests {
             self.open = !self.unavailable;
             self.open
         }
-        fn get(&mut self) -> Option<f32> { self.open.then_some(self.level) }
+        fn get(&mut self) -> Option<f32> {
+            (self.open && !std::mem::take(&mut self.fail_read)).then_some(self.level)
+        }
         fn set(&mut self, level: f32) -> bool {
             assert!(self.open);
+            if std::mem::take(&mut self.fail_write) {
+                if let Some(user) = self.manual_on_failure.take() { self.level = user; }
+                return false;
+            }
             self.level = level;
             self.sets.push(level);
             true
@@ -640,6 +668,45 @@ mod tests {
         assert!(v.sets.is_empty());
         level(&mut m, &mut v, 1, 10);
         assert!(close(v.level, 0.2));
+    }
+
+    #[test]
+    fn transient_endpoint_failures_do_not_compound_ducking() {
+        for fail_read in [true, false] {
+            let mut m = attached(40);
+            let mut v = FakeVolume::at(0.8);
+            level(&mut m, &mut v, 1, 0);
+            v.fail_read = fail_read;
+            v.fail_write = !fail_read;
+            level(&mut m, &mut v, 8, 50);
+            assert!(!m.active());
+            assert!(close(v.level, 0.8), "after restore (read error: {fail_read})");
+            level(&mut m, &mut v, 1, 100);
+            assert!(close(v.level, 0.32));
+        }
+    }
+
+    #[test]
+    fn a_transient_read_error_during_recovery_does_not_forget_the_start_volume() {
+        let mut m = attached(40);
+        let mut v = FakeVolume::at(0.8);
+        level(&mut m, &mut v, 1, 0);
+        v.fail_read = true;
+        level(&mut m, &mut v, 4, 100);
+        level(&mut m, &mut v, 8, 200);
+        assert!(close(v.level, 0.8));
+    }
+
+    #[test]
+    fn a_manual_change_between_restore_attempts_wins() {
+        let mut m = attached(40);
+        let mut v = FakeVolume::at(0.8);
+        level(&mut m, &mut v, 1, 0);
+        v.fail_write = true;
+        v.manual_on_failure = Some(0.1);
+        level(&mut m, &mut v, 9, 100);
+        assert!(close(v.level, 0.1));
+        assert!(!m.active());
     }
 
     #[test]
